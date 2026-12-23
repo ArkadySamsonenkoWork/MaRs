@@ -9,7 +9,7 @@ from enum import Enum
 
 from scipy.special import sph_harm_y
 
-import torch    
+import torch
 import torch.nn as nn
 
 from sklearn.metrics import pairwise_distances
@@ -18,69 +18,38 @@ from ._spherical_delaunay import hemisphere_mesh
 
 
 class BoundaryHandler:
-    """Handles boundary condition logic."""
-    @staticmethod
-    def get_boundary(boundary: str | None, init_indexes: list[int], is_start: bool):
-        if boundary == "reflection":
-            offsets = (2, 1) if is_start else (-3, -2)
-        elif boundary == "a":
-            offsets = (-3, -2) if is_start else (1, 2)
-        elif boundary is None:
-            return []
-        else:
-            raise ValueError("Invalid phi boundary condition.")
-        return [init_indexes[offset] for offset in offsets]
+    """Extension point for explicit azimuthal boundary conditions.
 
+    The current spherical mesh supports the default symmetry convention only:
+    a full azimuth has no geometric seam, and a reduced azimuth identifies
+    corresponding vertices on the start and end meridians. The gather map
+    returned by ``hemisphere_mesh`` implements this convention.
 
-class ThetaLine:
-    """Represents a line of constant theta with variable phi sampling.
-
-    Used during mesh construction to generate vertices with adaptive density
-    based on spherical geometry requirements.
+    Future boundary conditions may include reflection, for example
+    f(phi, theta) = f(pi - phi, theta), which is distinct from periodicity
+    f(phi + pi, theta) = f(phi, theta). No reflection logic is implemented here.
     """
-    def __init__(self, theta: float, points: int, phi_limits: tuple[float, float],
-                 last_point: bool):
-        """Initialize theta line with sampling parameters.
 
-        :param theta: Polar angle in radians [0, pi]
-        :type theta: float
-        :param points: Number of latent sampling points along phi
-        :type points: int
-        :param phi_limits: (phi_min, phi_max) bounds in radians
-        :type phi_limits: tuple[float, float]
-        :param last_point: Whether to include the endpoint at phi_max
-        :type last_point: bool
+    @staticmethod
+    def validate(boundary: tp.Union[str, None]) -> None:
+        """Reject explicit boundary conditions until they are implemented."""
+        if boundary is not None:
+            raise NotImplementedError(
+                f"Explicit boundary condition {boundary!r} is not implemented. "
+                "Use boundaries_cond=None for the current azimuthal symmetry convention."
+            )
+
+    @staticmethod
+    def get_boundary(boundary: tp.Union[str, None],
+                     init_indexes: list[int], is_start: bool) -> list[int]:
+        """Reserved interface for future boundary index construction.
+
+        The default symmetry uses the geometry gather map instead of this
+        method. Ring-based index offsets are not valid for an unstructured
+        spherical mesh.
         """
-        self.phi_limits = phi_limits
-        self.theta = theta
-        self.latent_points = points
-        self.last_point = last_point
-
-    def _compute_visible_points(self):
-        """Compute number of visible points after boundary handling.
-
-        :return: Number of points to actually generate
-        :rtype: int
-        """
-        if self.last_point:
-            return self.latent_points
-        return self.latent_points if self.latent_points == 1 else self.latent_points - 1
-
-    def phi_theta(self):
-        """Generate (phi, theta) coordinate pairs for this theta line.
-
-        :return: List of (phi, theta) tuples in radians
-        :rtype: list[tuple[float, float]]
-        """
-        if self.latent_points == 1:
-            return [(0.0, 0.0)]
-        delta_phi = self.phi_limits[1] - self.phi_limits[0]
-        if self.last_point:
-            return [(self.phi_limits[0] + point * delta_phi / (self.latent_points - 1), self.theta) for point in
-                    range(self.latent_points)]
-        else:
-            return [(self.phi_limits[0] + point * delta_phi / (self.latent_points - 1), self.theta) for point in
-                    range(self.latent_points - 1)]
+        BoundaryHandler.validate(boundary)
+        raise NotImplementedError("Explicit boundary index construction is not implemented")
 
 
 class BaseInterpolator(nn.Module, ABC):
@@ -94,16 +63,16 @@ class BaseInterpolator(nn.Module, ABC):
     @abc.abstractmethod
     def __init__(self, init_vertices: tp.Union[list[tuple[float, float]], np.ndarray],
                  extended_vertices: tp.Union[list[tuple[float, float]], np.ndarray],
-                 device: torch.device, dtype: torch.dtype, *args, **kwargs):
+                 device: torch.device, dtype: torch.dtype, *args: tp.Any, **kwargs: tp.Any) -> None:
         """
         Initialize the interpolator with source and target vertex sets.
 
         :param init_vertices: Base mesh vertices as (phi, theta) pairs.
             Shape (N, 2) with phi ∈ [0, 2π), theta ∈ [0, π/2].
-        :type init_vertices: list[tuple[float, float]] | np.ndarray
+        :type init_vertices: tp.Union[list[tuple[float, float]], np.ndarray]
         :param extended_vertices: Target vertices for interpolation.
             Shape (M, 2) with phi ∈ [0, 2π), theta ∈ [0, π/2].
-        :type extended_vertices: list[tuple[float, float]] | np.ndarray
+        :type extended_vertices: tp.Union[list[tuple[float, float]], np.ndarray]
         :param device: Computation device for storing tensors
         :type device: torch.device
         :param dtype: Floating point precision for computations
@@ -134,26 +103,9 @@ class BaseInterpolator(nn.Module, ABC):
         v = np.stack([x, y, z], axis=1)
         return v / np.linalg.norm(v, axis=1, keepdims=True)
 
-    def _to_lat_long(self, vertices: list[tuple[float, float]]) -> np.ndarray:
-        """
-        Convert (phi, theta) spherical coordinates to latitude-longitude format.
-
-        Transforms:
-          - longitude = phi
-          - latitude = π/2 - theta
-
-        :param vertices: List of (phi, theta) pairs in radians
-        :type vertices: list[tuple[float, float]]
-        :return: Array of shape (N, 2) with [latitude, longitude] in radians
-        :rtype: np.ndarray
-        """
-        vertices = np.array(vertices)[:, ::-1]
-        vertices[:, 0] = np.pi / 2 - vertices[:, 0]
-        return np.array(vertices)
-
     @abc.abstractmethod
     def forward(self, f_values: torch.Tensor) -> torch.Tensor:
-        """Interpolate values at extended points using RBF interpolation.
+        """Interpolate values at extended points.
 
         :param f_values: Tensor of shape (..., N), where N = number of base vertices.
         :return: Interpolated values of shape (..., M), where M = number of extended vertices.
@@ -179,27 +131,27 @@ class RBFInterpolator(BaseInterpolator):
     """Radial Basis Function interpolator for spherical mesh refinement with symmetry awareness.
 
     Performs interpolation from a coarse base mesh to a finer extended mesh on the unit sphere
-    using geodesic (great-circle) distances and robust regularization.
+    using Euclidean chord distances between Cartesian unit vectors and regularization.
     """
     def __init__(self,
                  init_vertices: tp.Union[list[tuple[float, float]], np.ndarray],
                  extended_vertices: tp.Union[list[tuple[float, float]], np.ndarray],
                  kernel: str = "cubic",
-                 regularization="tikhonov",
+                 regularization: str = "tikhonov",
                  jitter: float = 1e-5,
                  epsilon: float = 1e-8,
                  device: torch.device = torch.device("cpu"),
-                 dtype: torch.dtype = torch.float32):
+                 dtype: torch.dtype = torch.float32) -> None:
         """Initialize RBF interpolator with spherical geometry.
 
         :param init_vertices: Base mesh vertices as (phi, theta) pairs on upper hemisphere.
             Shape (N, 2) with phi ∈ [0, 2π), theta ∈ [0, π/2].
-        :type init_vertices: list[tuple[float, float]] | np.ndarray
+        :type init_vertices: tp.Union[list[tuple[float, float]], np.ndarray]
         :param extended_vertices: Target vertices for interpolation.
             Shape (M, 2). with phi ∈ [0, 2π), theta ∈ [0, π/2].
 
-        :type extended_vertices: list[tuple[float, float]] | np.ndarray
-        :param kernel: RBF kernel type. Default is  "thin_plate". It supporst also
+        :type extended_vertices: tp.Union[list[tuple[float, float]], np.ndarray]
+        :param kernel: RBF kernel type. Default is "cubic". It also supports "thin_plate",
             "gaussian", "multiquadric", "inverse_multiquadric", "linear", "cubic".
         :type kernel: str
 
@@ -225,9 +177,6 @@ class RBFInterpolator(BaseInterpolator):
         base = self._to_cartesian(init_vertices)
         extended = self._to_cartesian(extended_vertices)
 
-        base = base
-        extended = extended
-
         dists = pairwise_distances(base, base)
         K = self._rbf(dists)
 
@@ -247,12 +196,11 @@ class RBFInterpolator(BaseInterpolator):
         W = torch.linalg.lstsq(K_torch, K_ext_torch.mT).solution
 
         self.register_buffer("_transform_matrix", W.to(device))
-        #self.register_buffer("_transform_matrix", torch.matmul(K_inv, K_ext_torch.mT).to(device))
 
-    def _estimate_lambda_max(self, K_torch: torch.Tensor):
+    def _estimate_lambda_max(self, K_torch: torch.Tensor) -> torch.Tensor:
         return torch.linalg.matrix_norm(K_torch, ord=2)
 
-    def _spherical_harmonic_regularization(self, vertices: np.ndarray, max_l=5) -> np.ndarray:
+    def _spherical_harmonic_regularization(self, vertices: np.ndarray, max_l: int = 5) -> np.ndarray:
         """Use spherical harmonics as a smoother prior."""
         phi = vertices[:, 0]
         theta = vertices[:, 1]
@@ -322,7 +270,7 @@ class BarycentricInterpolator(BaseInterpolator):
                  init_triangulation: np.ndarray,
                  device: torch.device = torch.device("cpu"),
                  dtype: torch.dtype = torch.float32,
-                 tol: float = 1e-10):
+                 tol: float = 1e-10) -> None:
         """
         Initialize the spherical barycentric interpolator.
 
@@ -520,7 +468,7 @@ class BarycentricInterpolator(BaseInterpolator):
         bary = np.stack([w_a, w_b, w_c], axis=1)
         return bary
 
-    def _compute_barycentric_weights(self, device, dtype) -> torch.Tensor:
+    def _compute_barycentric_weights(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         """
        Construct the interpolation weight matrix.
 
@@ -602,28 +550,33 @@ class MeshProcessorBase(nn.Module):
                  phi_limits: tuple[float, float],
                  boundaries_cond: tp.Optional[str],
                  device: torch.device,
-                 dtype: torch.dtype):
+                 dtype: torch.dtype) -> None:
         """Initialize mesh processor with geometric parameters.
 
        :param init_grid_frequency: Base resolution parameter controlling vertex count
        :type init_grid_frequency: int
        :param phi_limits: (phi_min, phi_max) bounds in radians
        :type phi_limits: tuple[float, float]
-       :param boundaries_cond: Boundary handling: "periodic", "reflection", "a", or None
-       :type boundaries_cond: str | None
+       :param boundaries_cond: Reserved explicit boundary condition; only None is supported
+       :type boundaries_cond: tp.Union[str, None]
        :param device: Computation device
        :type device: torch.device
        :param dtype: Floating point precision
        :type dtype: torch.dtype
        """
+        BoundaryHandler.validate(boundaries_cond)
         super().__init__()
         self.init_grid_frequency = init_grid_frequency
         self.phi_limits = phi_limits
         self.boundaries_cond = boundaries_cond
-        self.last_point = boundaries_cond != "periodic"
 
     @staticmethod
-    def _create_mesh(grid_frequency, phi_limits):
+    def _create_mesh(grid_frequency: int, phi_limits: tuple[float, float]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Construct the spherical geometry and symmetry gather map.
+
+        See ``hemisphere_mesh`` for golden-angle sampling, spherical Lloyd
+        relaxation, the current symmetry convention and triangulation.
+        """
         return hemisphere_mesh(grid_frequency, phi_limits)
 
 
@@ -647,7 +600,7 @@ class InterpolatingMeshProcessor(MeshProcessorBase):
                  interpolator: tp.Union[InterpolatorsName, tp.Type[BaseInterpolator]],
                  interpolator_kwargs: tp.Optional[dict[str, tp.Any]],
                  device: torch.device,
-                 dtype: torch.dtype):
+                 dtype: torch.dtype) -> None:
         """Initialize interpolating mesh processor.
 
        :param interpolate_grid_frequency: Target resolution for interpolation
@@ -656,8 +609,8 @@ class InterpolatingMeshProcessor(MeshProcessorBase):
        :type init_grid_frequency: int
        :param phi_limits: (phi_min, phi_max) bounds
        :type phi_limits: tuple[float, float]
-       :param boundaries_cond: Boundary condition type
-       :type boundaries_cond: str | None
+       :param boundaries_cond: Reserved explicit boundary condition; only None is supported
+       :type boundaries_cond: tp.Union[str, None]
 
        :param interpolator: Interpolator type or custom class
        :type interpolator: tp.Union[InterpolatorsName, type[BaseInterpolator]]
@@ -696,9 +649,9 @@ class InterpolatingMeshProcessor(MeshProcessorBase):
         Instantiate interpolator based on specification.
 
         :param interpolator: Enum value or BaseInterpolator subclass
-        :type interpolator: InterpolatorsName | type[BaseInterpolator]
+        :type interpolator: tp.Union[InterpolatorsName, tp.Type[BaseInterpolator]]
         :param interpolator_kwargs: Configuration parameters for constructor
-        :type interpolator_kwargs: dict[str, Any] | None
+        :type interpolator_kwargs: tp.Union[dict[str, tp.Any], None]
         :param device: Computation device
         :type device: torch.device
         :param dtype: Floating point precision
@@ -753,15 +706,13 @@ class InterpolatingMeshProcessor(MeshProcessorBase):
 class BoundaryMeshProcessor(MeshProcessorBase):
     """Mesh processor with boundary condition handling but no interpolation.
 
-    Used when mesh resolution remains constant but boundary conditions require
-    special vertex handling.
     """
     def __init__(self,
                  init_grid_frequency: int,
                  phi_limits: tuple[float, float],
                  boundaries_cond: tp.Optional[str],
                  device: torch.device,
-                 dtype: torch.dtype):
+                 dtype: torch.dtype) -> None:
         """
         Initialize boundary-aware mesh processor.
 
@@ -769,8 +720,8 @@ class BoundaryMeshProcessor(MeshProcessorBase):
         :type init_grid_frequency: int
         :param phi_limits: Azimuthal bounds (phi_min, phi_max)
         :type phi_limits: tuple[float, float]
-        :param boundaries_cond: Boundary condition type
-        :type boundaries_cond: str | None
+        :param boundaries_cond: Reserved explicit boundary condition; only None is supported
+        :type boundaries_cond: tp.Union[str, None]
         :param device: Computation device
         :type device: torch.device
         :param dtype: Floating point precision
@@ -806,7 +757,7 @@ class BoundaryMeshProcessor(MeshProcessorBase):
 def delaunay_mesh_processor_factory(init_grid_frequency: int,
                            interpolate_grid_frequency: int,
                            interpolate: bool,
-                           interpolator: InterpolatorsName,
+                           interpolator: tp.Union[InterpolatorsName, tp.Type[BaseInterpolator]],
                            interpolator_kwargs: tp.Optional[dict[str, tp.Any]],
                            boundaries_cond: tp.Optional[str],
                            phi_limits: tuple[float, float],
@@ -814,7 +765,8 @@ def delaunay_mesh_processor_factory(init_grid_frequency: int,
                            dtype: torch.dtype) -> tp.Union[InterpolatingMeshProcessor, BoundaryMeshProcessor]:
     """Factory function for creating appropriate mesh processor instance.
 
-    Selects processor type based on interpolation requirements and boundary conditions.
+    Selects the processor according to whether interpolation is requested.
+    Both processors retain the boundary-condition interface for future extensions.
 
     :param init_grid_frequency: Base mesh resolution
     :type init_grid_frequency: int
@@ -822,13 +774,13 @@ def delaunay_mesh_processor_factory(init_grid_frequency: int,
     :type interpolate_grid_frequency: int
     :param interpolate: Whether to perform mesh refinement interpolation
     :type interpolate: bool
-    :param boundaries_cond: Boundary condition type
-    :type boundaries_cond: str | None
+    :param boundaries_cond: Reserved explicit boundary condition; only None is supported
+    :type boundaries_cond: tp.Union[str, None]
 
     :param interpolator: Enum value or BaseInterpolator subclass
-    :type interpolator: InterpolatorsName | type[BaseInterpolator]
+    :type interpolator: tp.Union[InterpolatorsName, tp.Type[BaseInterpolator]]
     :param interpolator_kwargs: Configuration parameters for constructor
-    :type interpolator_kwargs: dict[str, Any] | None
+    :type interpolator_kwargs: tp.Union[dict[str, tp.Any], None]
 
     :param phi_limits: (phi_min, phi_max) bounds
     :type phi_limits: tuple[float, float]
@@ -848,14 +800,11 @@ def delaunay_mesh_processor_factory(init_grid_frequency: int,
             boundaries_cond=boundaries_cond, interpolator=interpolator,
             interpolator_kwargs=interpolator_kwargs, device=device, dtype=dtype
         )
-    elif boundaries_cond != "periodic":
-        return BoundaryMeshProcessor(
-            init_grid_frequency=init_grid_frequency,
-            phi_limits=phi_limits,
-            boundaries_cond=boundaries_cond, device=device, dtype=dtype
-        )
-    else:
-        raise ValueError("Must specify either interpolation or non-periodic boundaries")
+    return BoundaryMeshProcessor(
+        init_grid_frequency=init_grid_frequency,
+        phi_limits=phi_limits,
+        boundaries_cond=boundaries_cond, device=device, dtype=dtype
+    )
 
 
 class DelaunayMesh(BaseMeshPowder):
@@ -866,7 +815,6 @@ class DelaunayMesh(BaseMeshPowder):
     """
 
     def __init__(self,
-                 eps: float = 1e-7,
                  phi_limits: tuple[float, float] = (0.0, 2 * math.pi),
                  initial_grid_frequency: int = 20,
                  interpolation_grid_frequency: int = 40,
@@ -875,19 +823,20 @@ class DelaunayMesh(BaseMeshPowder):
                  interpolator: tp.Union[str, InterpolatorsName, tp.Type[BaseInterpolator]] = InterpolatorsName.RBF,
                  interpolator_kwargs: tp.Optional[dict[str, tp.Any]] = None,
                  device: torch.device = torch.device("cpu"),
-                 dtype: torch.dtype = torch.float32):
+                 dtype: torch.dtype = torch.float32) -> None:
         """Initialize Delaunay mesh with geometric and processing parameters.
 
-        :param eps: Legacy configuration parameter; no artificial pole offset is used
-        :type eps: float
         :param phi_limits: (phi_min, phi_max) bounds in radians
         :type phi_limits: tuple[float, float]
         :param initial_grid_frequency: Base resolution parameter
         :type initial_grid_frequency: int
         :param interpolation_grid_frequency: Target resolution when interpolating
         :type interpolation_grid_frequency: int
-        :param boundaries_cond: Doesn't support yet
-        :type boundaries_cond: tp.Optional[str, None]
+        :param boundaries_cond: Reserved explicit boundary condition. None preserves the
+            current convention: full azimuth is seamless; reduced azimuth reuses
+            start-meridian values at the end meridian. Explicit modes, including
+            reflection, raise NotImplementedError.
+        :type boundaries_cond: tp.Optional[str]
         :param interpolate: Whether to interpolate to higher resolution mesh
 
         :type interpolate: bool
@@ -910,7 +859,6 @@ class DelaunayMesh(BaseMeshPowder):
         """
         super().__init__(device=device, dtype=dtype)
         self.dtype = dtype
-        self.eps = eps
 
         self.phi_limit = phi_limits
         self.initial_grid_frequency = initial_grid_frequency
@@ -919,23 +867,21 @@ class DelaunayMesh(BaseMeshPowder):
         else:
             self.interpolation_grid_frequency = initial_grid_frequency
 
-        if boundaries_cond is not None:
-            raise NotImplementedError("Boundaries condition is not supported in this version")
+        BoundaryHandler.validate(boundaries_cond)
+        self.boundaries_cond = boundaries_cond
 
         if isinstance(interpolator, str):
             interpolator = InterpolatorsName(interpolator)
 
         self.mesh_processor = delaunay_mesh_processor_factory(initial_grid_frequency, interpolation_grid_frequency,
-                                                     interpolate=interpolate,
-                                                     interpolator=interpolator,
-                                                     interpolator_kwargs=interpolator_kwargs,
-                                                     boundaries_cond=boundaries_cond,
-                                                     phi_limits=phi_limits,
-                                                     device=device, dtype=dtype)
+                                                              interpolate=interpolate,
+                                                              interpolator=interpolator,
+                                                              interpolator_kwargs=interpolator_kwargs,
+                                                              boundaries_cond=boundaries_cond,
+                                                              phi_limits=phi_limits,
+                                                              device=device, dtype=dtype)
 
-        (initial_grid,
-         post_grid,
-         post_simplices) = self.create_initial_cache_data(device)
+        (initial_grid, post_grid, post_simplices) = self.create_initial_cache_data(device)
 
         self.register_buffer("_initial_grid", initial_grid)
         self.register_buffer("_post_grid", post_grid)
@@ -947,7 +893,10 @@ class DelaunayMesh(BaseMeshPowder):
         self.to(device)
 
     def create_initial_cache_data(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Precompute and cache mesh geometry data on specified device.
+        """Convert constructed mesh geometry to tensors on the specified device.
+
+        These tensors are stored as buffers of this mesh instance; there is no
+        global geometry cache.
 
         :param device: Target computation device
         :type device: torch.device
@@ -1003,14 +952,13 @@ class DelaunayMesh(BaseMeshPowder):
         """
         return self.mesh_processor(f_init)
 
-    def to_json_dict(self) -> dict:
+    def to_json_dict(self) -> dict[str, tp.Any]:
         return {
             "type": "DelaunayMesh",
-            "eps": self.eps,
             "phi_limits": self.phi_limit,
             "initial_grid_frequency": self.initial_grid_frequency,
             "interpolation_grid_frequency": self.interpolation_grid_frequency,
-            "boundaries_cond": None,
+            "boundaries_cond": self.boundaries_cond,
             "interpolate": (self.interpolation_grid_frequency > self.initial_grid_frequency),
             "interpolator": self._interpolator_name,
             "interpolator_kwargs": self._interpolator_kwargs,
@@ -1028,7 +976,6 @@ class DelaunayMesh(BaseMeshPowder):
         :return: A new :class:`DelaunayMesh` instance.
         """
         return cls(
-            eps=data.get("eps", 1e-7),
             phi_limits=tuple(data.get("phi_limits", (0.0, 2 * math.pi))),
             initial_grid_frequency=data.get("initial_grid_frequency", 20),
             interpolation_grid_frequency=data.get("interpolation_grid_frequency", 40),
@@ -1043,17 +990,17 @@ class DelaunayMesh(BaseMeshPowder):
 
 class DelaunayMeshFullSphere(DelaunayMesh):
     def __init__(self,
-                 eps: float = 1e-7,
                  phi_limits: tuple[float, float] = (0, 2 * math.pi),
                  initial_grid_frequency: int = 20,
                  interpolation_grid_frequency: int = 40,
-                 boundaries_cond=None,
-                 interpolate=False,
-                 dtype=torch.float32, device: torch.device = torch.device("cpu")):
-        super().__init__(eps, phi_limits, initial_grid_frequency,
-                         interpolation_grid_frequency, boundaries_cond, interpolate,
-                         device=device, dtype=dtype
-                         )
+                 boundaries_cond: tp.Optional[str] = None,
+                 interpolate: bool = False,
+                 dtype: torch.dtype = torch.float32, device: torch.device = torch.device("cpu")) -> None:
+        super().__init__(phi_limits=phi_limits,
+                         initial_grid_frequency=initial_grid_frequency,
+                         interpolation_grid_frequency=interpolation_grid_frequency,
+                         boundaries_cond=boundaries_cond, interpolate=interpolate,
+                         device=device, dtype=dtype)
         _second_unit = self._initial_grid.clone()
 
         _second_unit[:, 1] = torch.pi - _second_unit[:, 1]

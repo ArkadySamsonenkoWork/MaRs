@@ -1,0 +1,194 @@
+{
+  "schema_version": 2,
+  "runtime": {
+    "timestamp_utc": "2026-11-24T13:29:19.466411+00:00",
+    "mars_version": "0.0.6.post7",
+    "mars_source_sha256": "14a661c844282fd961686dcce25e09793061f160917d4b38cac108efab857167",
+    "python_version": "3.10.9",
+    "pytorch_version": "2.5.0+cpu",
+    "numpy_version": "1.26.4",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "processor": "Intel64 Family 6 Model 158 Stepping 11, GenuineIntel",
+    "device": "cpu",
+    "cuda_device": null,
+    "cuda_version": null,
+    "dtype": "torch.float64",
+    "torch_threads": 1,
+    "torch_interop_threads": 4
+  },
+  "run_config": {
+    "simulation": {
+      "frequency_hz": 9500000000.0,
+      "temperature_k": 293.0,
+      "harmonic": 1,
+      "recompute_spin_parameters": true,
+      "cpu_threads": 1
+    },
+    "reference": {
+      "output_dir": "reference_spectra/reference_v1",
+      "mesh_size": 80,
+      "interpolate": false,
+      "field_points": 4097,
+      "device": "cpu"
+    },
+    "benchmark": {
+      "result_dir": "benchmarking_result",
+      "mesh_sizes": [
+        20,
+        40,
+        60,
+        80
+      ],
+      "interpolate": false,
+      "device": "cpu",
+      "dtype": "float64",
+      "n_warmup": 2,
+      "n_iterations": 5
+    },
+    "reference_solver": {
+      "res_field_r_tol": 1e-07,
+      "intensity_threshold": 0.0001,
+      "res_field_chunk_size": "auto",
+      "integration_computation_method": "mean"
+    },
+    "benchmark_solver": {
+      "res_field_r_tol": 1e-05,
+      "intensity_threshold": 0.0001,
+      "res_field_chunk_size": "auto",
+      "integration_computation_method": "mean"
+    },
+    "broadening_variants": [
+      {},
+      {
+        "gauss": 0.0005,
+        "lorentz": 0.0005
+      },
+      {
+        "gauss": 0.0025,
+        "lorentz": 0.00025
+      }
+    ]
+  },
+  "entries": {
+    "6b8d48125f28d41f618b": {
+      "csv": "two_electron/6b8d48125f28d41f618b.csv",
+      "json": "two_electron/6b8d48125f28d41f618b.json"
+    },
+    "b0feb6d5abf129fcfd21": {
+      "csv": "two_electron/b0feb6d5abf129fcfd21.csv",
+      "json": "two_electron/b0feb6d5abf129fcfd21.json"
+    },
+    "a98f386dacb003698a22": {
+      "csv": "two_electron/a98f386dacb003698a22.csv",
+      "json": "two_electron/a98f386dacb003698a22.json"
+    },
+    "3db4951a597177480631": {
+      "csv": "three_electron/3db4951a597177480631.csv",
+      "json": "three_electron/3db4951a597177480631.json"
+    },
+    "87cdcdba55b05b7b2ee5": {
+      "csv": "three_electron/87cdcdba55b05b7b2ee5.csv",
+      "json": "three_electron/87cdcdba55b05b7b2ee5.json"
+    },
+    "da2533e24e11d335906a": {
+      "csv": "three_electron/da2533e24e11d335906a.csv",
+      "json": "three_electron/da2533e24e11d335906a.json"
+    },
+    "07ec5d75c8d1e1dffe29": {
+      "csv": "four_electron/07ec5d75c8d1e1dffe29.csv",
+      "json": "four_electron/07ec5d75c8d1e1dffe29.json"
+    },
+    "7195ca37138172ccb3cd": {
+      "csv": "four_electron/7195ca37138172ccb3cd.csv",
+      "json": "four_electron/7195ca37138172ccb3cd.json"
+    },
+    "fbe8ce2ba30a33a70b03": {
+      "csv": "four_electron/fbe8ce2ba30a33a70b03.csv",
+      "json": "four_electron/fbe8ce2ba30a33a70b03.json"
+    },
+    "061296094cedbf0b1174": {
+      "csv": "electron_pair_nitrogen/061296094cedbf0b1174.csv",
+      "json": "electron_pair_nitrogen/061296094cedbf0b1174.json"
+    },
+    "d9bd847bc8578247f922": {
+      "csv": "electron_pair_nitrogen/d9bd847bc8578247f922.csv",
+      "json": "electron_pair_nitrogen/d9bd847bc8578247f922.json"
+    },
+    "63ddb07a776757a2afb6": {
+      "csv": "electron_pair_nitrogen/63ddb07a776757a2afb6.csv",
+      "json": "electron_pair_nitrogen/63ddb07a776757a2afb6.json"
+    },
+    "b279f9428a79e0964903": {
+      "csv": "manganese/b279f9428a79e0964903.csv",
+      "json": "manganese/b279f9428a79e0964903.json"
+    },
+    "bc1c6d648df9d89f1741": {
+      "csv": "manganese/bc1c6d648df9d89f1741.csv",
+      "json": "manganese/bc1c6d648df9d89f1741.json"
+    },
+    "6d078f3dcd6a95534448": {
+      "csv": "manganese/6d078f3dcd6a95534448.csv",
+      "json": "manganese/6d078f3dcd6a95534448.json"
+    },
+    "f2bcba0da5096ab22e1e": {
+      "csv": "spin_three_halves_pair/f2bcba0da5096ab22e1e.csv",
+      "json": "spin_three_halves_pair/f2bcba0da5096ab22e1e.json"
+    },
+    "8b15efa7e24de1101f13": {
+      "csv": "spin_three_halves_pair/8b15efa7e24de1101f13.csv",
+      "json": "spin_three_halves_pair/8b15efa7e24de1101f13.json"
+    },
+    "45755141edb090a8021d": {
+      "csv": "spin_three_halves_pair/45755141edb090a8021d.csv",
+      "json": "spin_three_halves_pair/45755141edb090a8021d.json"
+    },
+    "7cca1fa915f91069928e": {
+      "csv": "tetrahedral_cluster/7cca1fa915f91069928e.csv",
+      "json": "tetrahedral_cluster/7cca1fa915f91069928e.json"
+    },
+    "86df4eb8eaa1a49db1d3": {
+      "csv": "tetrahedral_cluster/86df4eb8eaa1a49db1d3.csv",
+      "json": "tetrahedral_cluster/86df4eb8eaa1a49db1d3.json"
+    },
+    "f7ea4bd76673b25bdc2d": {
+      "csv": "tetrahedral_cluster/f7ea4bd76673b25bdc2d.csv",
+      "json": "tetrahedral_cluster/f7ea4bd76673b25bdc2d.json"
+    },
+    "291cda7f817ee953d29d": {
+      "csv": "spin_one_triangle/291cda7f817ee953d29d.csv",
+      "json": "spin_one_triangle/291cda7f817ee953d29d.json"
+    },
+    "2c1af145a5d24e4925ab": {
+      "csv": "spin_one_triangle/2c1af145a5d24e4925ab.csv",
+      "json": "spin_one_triangle/2c1af145a5d24e4925ab.json"
+    },
+    "983c1a7118df9ca1cd60": {
+      "csv": "spin_one_triangle/983c1a7118df9ca1cd60.csv",
+      "json": "spin_one_triangle/983c1a7118df9ca1cd60.json"
+    },
+    "61280b3a97ce8760408a": {
+      "csv": "spin_half_triangle/61280b3a97ce8760408a.csv",
+      "json": "spin_half_triangle/61280b3a97ce8760408a.json"
+    },
+    "6912f8d69ddb27a1823f": {
+      "csv": "spin_half_triangle/6912f8d69ddb27a1823f.csv",
+      "json": "spin_half_triangle/6912f8d69ddb27a1823f.json"
+    },
+    "b53968d6da6d27acb1c7": {
+      "csv": "spin_half_triangle/b53968d6da6d27acb1c7.csv",
+      "json": "spin_half_triangle/b53968d6da6d27acb1c7.json"
+    },
+    "42fc6be40971327008fa": {
+      "csv": "central_site_cluster/42fc6be40971327008fa.csv",
+      "json": "central_site_cluster/42fc6be40971327008fa.json"
+    },
+    "9d82f991fad1e3425b51": {
+      "csv": "central_site_cluster/9d82f991fad1e3425b51.csv",
+      "json": "central_site_cluster/9d82f991fad1e3425b51.json"
+    },
+    "0e2c0f2e74ddb0f09564": {
+      "csv": "central_site_cluster/0e2c0f2e74ddb0f09564.csv",
+      "json": "central_site_cluster/0e2c0f2e74ddb0f09564.json"
+    }
+  }
+}

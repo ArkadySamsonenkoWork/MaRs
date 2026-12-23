@@ -19,7 +19,13 @@ from .. import utils
 from ..mesher import BaseMesh
 from ..spin_model import BaseSample, SolidSample, SolidSampleExpandedStrain,\
     SpinSystem, Interaction, DEInteraction
-from ..spectra_manager import StationarySpectra, BaseResSpectra
+
+from ..spectra_manager import (
+    BaseResSpectra,
+    StationarySpectra,
+    StationaryFreqSpectra,
+    TruncTimeSpectra,
+)
 
 
 if tp.TYPE_CHECKING:
@@ -41,7 +47,38 @@ def _save_to_disk(
         json.dump(metadata, f, indent=2)
 
     if tensor_dict:
+        tensor_dict = {
+            key: tensor.detach().cpu().contiguous().clone()
+            for key, tensor in tensor_dict.items()
+        }
         safetensors.torch.save_file(tensor_dict, str(safetensors_path))
+    else:
+        safetensors_path.unlink(missing_ok=True)
+
+
+def _convert_loaded_tensor(tensor: torch.Tensor, dtype: torch.dtype,
+                           device: torch.device) -> torch.Tensor:
+    """Convert real, complex and integer tensors to the requested precision.
+
+    Boolean tensors are unchanged. Reject integer narrowing that would overflow.
+    Index tensors requiring int64 must be converted at their point of use.
+    """
+    if dtype not in (torch.float32, torch.float64):
+        raise ValueError("dtype must be torch.float32 or torch.float64")
+    if tensor.dtype == torch.bool:
+        return tensor.to(device=device)
+    if tensor.is_floating_point():
+        return tensor.to(device=device, dtype=dtype)
+    if tensor.is_complex():
+        target = torch.complex64 if dtype == torch.float32 else torch.complex128
+        return tensor.to(device=device, dtype=target)
+    target = torch.int32 if dtype == torch.float32 else torch.int64
+    if tensor.numel():
+        values = tensor.detach().cpu().numpy()
+        bounds = torch.iinfo(target)
+        if int(values.min()) < bounds.min or int(values.max()) > bounds.max:
+            raise OverflowError(f"Integer values cannot be represented as {target}")
+    return tensor.to(device=device, dtype=target)
 
 
 def _load_from_disk(
@@ -49,6 +86,8 @@ def _load_from_disk(
         device: torch.device = torch.device("cpu"),
         dtype: torch.dtype = torch.float32) -> tp.Tuple[tp.Dict[str, tp.Any], tp.Dict[str, torch.Tensor]]:
     """Safely load metadata from JSON and tensors from Safetensors."""
+    if dtype not in (torch.float32, torch.float64):
+        raise ValueError("dtype must be torch.float32 or torch.float64")
     path = pathlib.Path(base_path)
     json_path = path.with_suffix(".json")
     safetensors_path = path.with_suffix(".safetensors")
@@ -58,9 +97,9 @@ def _load_from_disk(
 
     tensor_dict = {}
     if safetensors_path.exists():
-        tensor_dict = safetensors.torch.load_file(str(safetensors_path), device=str(device))
+        tensor_dict = safetensors.torch.load(safetensors_path.read_bytes())
         tensor_dict = {
-            k: v.to(device=device, dtype=dtype)
+            k: _convert_loaded_tensor(v, dtype, device)
             for k, v in tensor_dict.items()
         }
     return metadata, tensor_dict
@@ -162,11 +201,11 @@ class SpinSystemMetaData:
             electron_spins=data["electron_spins"],
             nucleus_labels=data.get("nucleus_labels", []),
             nuclear_spins=data.get("nuclear_spins", []),
-            electron_nucleus_pairs=data.get("electron_nucleus_pairs", []),
-            electron_electron_pairs=data.get("electron_electron_pairs", []),
-            zfs_pairs=data.get("zfs_pairs", []),
-            exchange_dipolar_pairs=data.get("exchange_dipolar_pairs", []),
-            nucleus_nucleus_pairs=data.get("nucleus_nucleus_pairs", []),
+            electron_nucleus_pairs=[tuple(pair) for pair in data.get("electron_nucleus_pairs", []) or []],
+            electron_electron_pairs=[tuple(pair) for pair in data.get("electron_electron_pairs", []) or []],
+            zfs_pairs=[tuple(pair) for pair in data.get("zfs_pairs", []) or []],
+            exchange_dipolar_pairs=[tuple(pair) for pair in data.get("exchange_dipolar_pairs", []) or []],
+            nucleus_nucleus_pairs=[tuple(pair) for pair in data.get("nucleus_nucleus_pairs", []) or []],
         )
 
     def is_equivalent(self, other: SpinSystemMetaData, rtol: float = 1e-5, atol: float = 1e-6) -> bool:
@@ -353,7 +392,7 @@ class SpinSystemInteractions:
                 utils.are_optional_tensors_close(
                     self.hyperfine_coupling_orientations, other.hyperfine_coupling_orientations, rtol, atol),
                 utils.are_optional_tensors_close(
-                    self.zfs_components, other.zfs_components),
+                    self.zfs_components, other.zfs_components, rtol, atol),
                 utils.are_optional_tensors_close(
                     self.dipolar_components, other.dipolar_components, rtol, atol),
                 utils.are_optional_tensors_close(
@@ -917,7 +956,9 @@ class SerializedSample:
                 mesh=mesh,
                 gauss=self.width.gauss,
                 lorentz=self.width.lorentz,
-                ham_strain=self.width.ham_strain
+                ham_strain=self.width.ham_strain,
+                device=device,
+                dtype=dtype,
             )
         elif sample_type == "SolidSample":
             return SolidSample(
@@ -925,14 +966,18 @@ class SerializedSample:
                 mesh=mesh,
                 gauss=self.width.gauss,
                 lorentz=self.width.lorentz,
-                ham_strain=self.width.ham_strain
+                ham_strain=self.width.ham_strain,
+                device=device,
+                dtype=dtype,
             )
         else:
             return BaseSample(
                 base_spin_system=base_spin_system,
                 mesh=mesh,
                 gauss=self.width.gauss,
-                lorentz=self.width.lorentz
+                lorentz=self.width.lorentz,
+                device=device,
+                dtype=dtype,
             )
 
     @classmethod
@@ -1022,8 +1067,8 @@ class PolarizationParameters:
 
         Converts scalar values, lists, or NumPy arrays to a float32 tensor.
         """
-        if not isinstance(self.temperature, torch.Tensor):
-            if not self.initial_populations is not None:
+        if self.temperature is not None and not isinstance(self.temperature, torch.Tensor):
+            if self.initial_populations is None:
                 self.temperature = torch.as_tensor(self.temperature, dtype=torch.float32)
             else:
                 self.temperature = torch.as_tensor(self.temperature,
@@ -1032,7 +1077,9 @@ class PolarizationParameters:
 
     def to_dict(self) -> tp.Tuple[tp.Dict[str, tp.Any], tp.Dict[str, torch.Tensor]]:
         meta = {"basis": self.basis}
-        tensors = {"temperature": self.temperature}
+        tensors = {}
+        if self.temperature is not None:
+            tensors["temperature"] = self.temperature
         if self.initial_populations is not None:
             tensors["initial_populations"] = self.initial_populations
         return meta, tensors
@@ -1040,7 +1087,7 @@ class PolarizationParameters:
     @classmethod
     def from_dict(cls, meta: tp.Dict[str, tp.Any], tensors: tp.Dict[str, torch.Tensor]) -> PolarizationParameters:
         return cls(
-            temperature=tensors["temperature"],
+            temperature=tensors.get("temperature"),
             basis=meta.get("basis"),
             initial_populations=tensors.get("initial_populations")
         )
@@ -1206,6 +1253,9 @@ class ExperimentalParameters:
                                `[min_pos, max_pos]`); it is intended for later
                                coordinate transformations or for storing metadata.
     :type position_shift: tp.Optional[torch.Tensor]
+
+    :param sweep_type: Swept coordinate, "field" or "frequency", if known.
+    :param harmonic: Detection harmonic, if known (0: absorption, 1: first derivative).
     """
     min_pos: torch.Tensor
     max_pos: torch.Tensor
@@ -1213,6 +1263,9 @@ class ExperimentalParameters:
     resonance_parameter: tp.Optional[torch.Tensor] = field(default=None)
     time_params: tp.Optional[TimeParameters] = field(default=None)
     position_shift: tp.Optional[torch.Tensor] = field(default=None)
+
+    sweep_type: tp.Optional[str] = None
+    harmonic: tp.Optional[int] = None
 
     def to_dict(self) -> tp.Tuple[tp.Dict[str, tp.Any], tp.Dict[str, torch.Tensor]]:
         """
@@ -1222,7 +1275,11 @@ class ExperimentalParameters:
                  and a dictionary of PyTorch tensors to be saved via Safetensors.
         :rtype: tp.Tuple[tp.Dict[str, tp.Any], tp.Dict[str, torch.Tensor]]
         """
-        meta = {"num_points": self.num_points}
+        meta = {
+            "num_points": self.num_points,
+            "sweep_type": self.sweep_type,
+            "harmonic": self.harmonic,
+        }
         tensors = {
             "min_pos": self.min_pos,
             "max_pos": self.max_pos,
@@ -1261,6 +1318,8 @@ class ExperimentalParameters:
             resonance_parameter=tensors.get("resonance_parameter"),
             time_params=time_params,
             position_shift=tensors.get("position_shift"),
+            sweep_type=meta.get("sweep_type"),
+            harmonic=meta.get("harmonic"),
         )
 
     def to_file(self, base_path: tp.Union[str, pathlib.Path]) -> None:
@@ -1305,7 +1364,9 @@ class ExperimentalParameters:
     @classmethod
     def parse_grid(cls, grid: tp.Optional[torch.Tensor],
                    resonance_parameter: tp.Optional[torch.Tensor] = None,
-                   time: tp.Optional[torch.Tensor] = None) -> tp.Optional[ExperimentalParameters]:
+                   time: tp.Optional[torch.Tensor] = None,
+                   sweep_type: tp.Optional[str] = None,
+                   harmonic: tp.Optional[int] = None) -> tp.Optional[ExperimentalParameters]:
         """
         Infers and parses 1D grid parameters from a given tensor.
 
@@ -1317,6 +1378,8 @@ class ExperimentalParameters:
                      Its min, max, and shape[0] will be used to populate the parameters.
         :param resonance_parameter: Optional context-dependent tensor (e.g., frequency or feature embedding).
         :param time: Optional 1D time tensor to be parsed into TimeParameters.
+        :param sweep_type: Swept coordinate, "field" or "frequency", if known.
+        :param harmonic: Detection harmonic, if known.
         :return: An instantiated ExperimentalParameters object, or None if `grid` is None.
         """
         if grid is None:
@@ -1331,6 +1394,8 @@ class ExperimentalParameters:
             resonance_parameter=resonance_parameter,
             time_params=time_params,
             position_shift=None,
+            sweep_type=sweep_type,
+            harmonic=harmonic,
         )
 
 
@@ -1367,13 +1432,7 @@ class CWSpectralData:
         :return: An instantiated ExperimentalParameters object.
         :rtype: ExperimentalParameters
         """
-        experimental_parameters = ExperimentalParameters(
-            min_pos=tensors["min_pos"],
-            max_pos=tensors["max_pos"],
-            num_points=meta["num_points"],
-            resonance_parameter=tensors.get("resonance_parameter"),
-            position_shift=meta.get("position_shift"),
-        )
+        experimental_parameters = ExperimentalParameters.from_dict(meta, tensors)
         spectrum = tensors["spectrum"]
         return cls(experimental_parameters=experimental_parameters, spectrum=spectrum)
 
@@ -1427,10 +1486,15 @@ class SerializedMarsSession:
                              dtype: torch.dtype = torch.float32
                              ):
         if sample_type == "SolidSample":
+            harmonic = 1
+            if (self.experimental_parameters is not None and
+                    self.experimental_parameters.harmonic is not None):
+                harmonic = self.experimental_parameters.harmonic
             return StationarySpectra(
                 sample=sample,
                 temperature=temperature,
                 freq=freq,
+                harmonic=harmonic,
                 device=device,
                 dtype=dtype
             )
@@ -1445,12 +1509,22 @@ class SerializedMarsSession:
         :param dtype: Torch data type for the tensors.
         :return: A fully instantiated MaRsExperiment.
         """
+        params = self.experimental_parameters
+        if params is not None:
+            if (params.sweep_type not in (None, "field")
+                    or params.time_params is not None):
+                raise NotImplementedError(
+                    "Reconstruction of this spectra manager is not implemented. "
+                    "Use mars.load(..., serialized=True)."
+                )
+
         sample = self.sample.to_mars_sample()
         field = None
         if self.experimental_parameters is not None:
             field = self.experimental_parameters.reconstruct_grid()
+
         creator = None
-        temperature = None
+        temperature = self.polarization.temperature if self.polarization is not None else None
         if (self.experimental_parameters is not None and
                 self.polarization is not None and
                 self.experimental_parameters.resonance_parameter is not None and
@@ -1482,13 +1556,19 @@ class SerializedMarsSession:
         :param filepath: Path to the file or folder.
         """
         path = pathlib.Path(filepath)
-        if path.is_dir() or path.suffix == "":
+        if path.is_dir() or path.suffix.lower() in ("", ".mars"):
             path.mkdir(parents=True, exist_ok=True)
             self.sample.to_file(path / "sample")
             if self.experimental_parameters is not None:
                 self.experimental_parameters.to_file(path / "experimental_parameters")
+            else:
+                for suffix in (".json", ".safetensors"):
+                    (path / "experimental_parameters").with_suffix(suffix).unlink(missing_ok=True)
             if self.polarization is not None:
                 self.polarization.to_file(path / "polarization")
+            else:
+                for suffix in (".json", ".safetensors"):
+                    (path / "polarization").with_suffix(suffix).unlink(missing_ok=True)
         else:
             raise NotImplementedError("filepath has wrong format. filepath should be folder")
 
@@ -1509,12 +1589,12 @@ class SerializedMarsSession:
 
             exp_params_path = path / "experimental_parameters"
             exp_params = None
-            if exp_params_path.exists():
+            if exp_params_path.with_suffix(".json").is_file():
                 exp_params = ExperimentalParameters.from_file(exp_params_path, device=device, dtype=dtype)
 
             pol_path = path / "polarization"
             polarization = None
-            if pol_path.exists():
+            if pol_path.with_suffix(".json").is_file():
                 polarization = PolarizationParameters.from_file(pol_path, device=device, dtype=dtype)
 
             return cls(sample=sample, experimental_parameters=exp_params, polarization=polarization)
@@ -1533,6 +1613,7 @@ class MarsSession:
     creator: tp.Optional[BaseResSpectra] = None
     field: tp.Optional[torch.Tensor] = None
     temperature: tp.Optional[tp.Union[torch.Tensor, float, int]] = None
+    frequency: tp.Optional[torch.Tensor] = None
 
     def __post_init__(self):
         """Ensure temperature is stored as a PyTorch tensor.
@@ -1542,6 +1623,82 @@ class MarsSession:
         if self.temperature is not None and not isinstance(self.temperature, torch.Tensor):
             self.temperature = torch.as_tensor(self.temperature, dtype=torch.float32)
 
+    def _get_experimental_grid(self) -> tp.Optional[tp.Tuple[torch.Tensor, str]]:
+        """Select the experimental grid and determine its sweep type.
+
+        :return: Pair (grid, sweep_type), or None if no grid is supplied.
+        :raises ValueError: If both field and frequency grids are supplied.
+        """
+        if self.field is not None and self.frequency is not None:
+            raise ValueError("Specify either field or frequency, not both")
+
+        if self.frequency is not None:
+            return self.frequency, "frequency"
+
+        if self.field is not None:
+            return self.field, "field"
+
+        return None
+
+    @staticmethod
+    def _get_creator_sweep_type(creator: BaseResSpectra) -> str:
+        """Determine the sweep type of a supported spectra manager.
+
+        :param creator: Spectra manager to inspect.
+        :return: "field" or "frequency".
+        :raises NotImplementedError: If the manager is time dependent.
+        :raises TypeError: If the manager type is unsupported.
+        """
+        if isinstance(creator, StationaryFreqSpectra):
+            return "frequency"
+
+        if isinstance(creator, TruncTimeSpectra):
+            raise NotImplementedError(
+                "Native time-dependent session serialization requires time-grid support"
+            )
+
+        if isinstance(creator, StationarySpectra):
+            return "field"
+
+        raise TypeError(
+            f"Unsupported spectra manager: {type(creator).__name__}"
+        )
+
+    def _extract_experimental_parameters(self) -> tp.Optional[ExperimentalParameters]:
+        """Extract the experimental grid and the fixed manager parameters.
+
+        The fixed resonance parameter retains its original units: Hz for
+        a field sweep and T for a frequency sweep. The manager is not modified.
+
+        :return: Experimental parameters, or None if no grid is supplied.
+        :raises ValueError: If the grid does not match the manager sweep type.
+        """
+        grid_info = self._get_experimental_grid()
+        if grid_info is None:
+            return None
+
+        grid, sweep_type = grid_info
+        resonance_parameter = None
+        harmonic = None
+
+        if self.creator is not None:
+            manager_sweep_type = self._get_creator_sweep_type(self.creator)
+            if manager_sweep_type != sweep_type:
+                raise ValueError(
+                    f"{type(self.creator).__name__} requires a {manager_sweep_type} grid, "
+                    f"not a {sweep_type} grid"
+                )
+
+            resonance_parameter = self.creator.resonance_parameter.detach().clone()
+            harmonic = int(self.creator.spectra_processor.spectra_integrator.harmonic)
+
+        return ExperimentalParameters.parse_grid(
+            grid=grid,
+            resonance_parameter=resonance_parameter,
+            sweep_type=sweep_type,
+            harmonic=harmonic,
+        )
+
     def to_serialized(self) -> SerializedMarsSession:
         """Convert the experiment into a serialized format.
 
@@ -1549,19 +1706,18 @@ class MarsSession:
         """
         sample_serialized = SerializedSample.from_mars_sample(self.sample)
 
-        exp_params = None
-        if self.creator is not None and self.field is not None:
-            freq = getattr(self.creator, "resonance_parameter", None)
-            exp_params = ExperimentalParameters.parse_grid(self.field, freq)
+        exp_params = self._extract_experimental_parameters()
 
         polarization = None
         if self.temperature is not None:
             polarization = PolarizationParameters(temperature=self.temperature)
         elif self.creator is not None:
-            temp = self.creator.intensity_calculator.temperature
-            if temp is not None and not isinstance(temp, torch.Tensor):
-                temp = torch.as_tensor(temp, dtype=torch.float32)
-            polarization = PolarizationParameters(temperature=temp)
+            temp = getattr(getattr(self.creator, "intensity_calculator", None), "temperature", None)
+            if temp is not None:
+                if not isinstance(temp, torch.Tensor):
+                    ref = sample_serialized.serialized_spin_system.interactions.g_tensor_components
+                    temp = torch.as_tensor(temp, dtype=ref.dtype, device=ref.device)
+                polarization = PolarizationParameters(temperature=temp)
 
         return SerializedMarsSession(
             sample=sample_serialized,

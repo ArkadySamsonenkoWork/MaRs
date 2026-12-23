@@ -580,11 +580,7 @@ def rotation_matrix_to_euler_angles(
         beta = torch.atan2(sin_beta, cos_beta_abs)
         nonsingular = cos_beta_abs > eps
 
-        alpha_singular = torch.where(
-            beta >= 0.0,
-            alpha_pos_lock,
-            alpha_neg_lock,
-        )
+        alpha_singular = torch.where(beta >= 0.0, alpha_pos_lock, alpha_neg_lock)
         alpha = torch.where(nonsingular, alpha_general, alpha_singular)
         gamma = torch.where(nonsingular, gamma_general, zero)
 
@@ -699,11 +695,7 @@ def _phase_to_positive(z: torch.Tensor, eps: float) -> torch.Tensor:
     """
     abs_z = z.abs()
 
-    return torch.where(
-        abs_z > eps,
-        z.conj() / abs_z.clamp_min(eps),
-        torch.ones_like(z),
-    )
+    return torch.where(abs_z > eps, z.conj() / abs_z.clamp_min(eps), torch.ones_like(z))
 
 
 def align_eigenvector_phases(
@@ -763,12 +755,8 @@ def align_eigenvector_phases(
         At eigenvalue crossings or degeneracies, eigenvector matching or
         degenerate-subspace alignment may be required before phase fixing.
     """
-    return V, None
-
     if V.ndim < 4:
-        raise ValueError(
-            "Expected V with shape [..., R, K, N, N]."
-        )
+        raise ValueError("Expected V with shape [..., R, K, N, N].")
 
     if eps is None:
         eps = 100.0 * torch.finfo(V.real.dtype).eps
@@ -778,41 +766,16 @@ def align_eigenvector_phases(
     max_v = abs_v.max(dim=-2, keepdim=True).values
     dominant_mask = abs_v >= max_v * (1.0 - eps)
 
-    # among tied components take the last one (|-1> comes last in MaRs order)
     n = abs_v.shape[-2]
     indices = n - 1 - dominant_mask.flip(-2).int().argmax(dim=-2, keepdim=True)
+    dominant = V_r0.gather(dim=-2, index=indices).squeeze(-2)
+    gauge_r0 = _phase_to_positive(dominant, eps)
 
-    dominant = V_r0.gather(
-        dim=-2,
-        index=indices,
-    ).squeeze(-2)
-    gauge_r0 = _phase_to_positive(
-        dominant,
-        eps,
-    )
+    overlap = (V[..., :-1, :, :, :].conj() * V[..., 1:, :, :, :]).sum(dim=-2)
+    relative_phase = _phase_to_positive(overlap, eps)
+    accumulated = torch.cumprod(relative_phase, dim=-3)
 
-    overlap = (
-        V[..., :-1, :, :, :].conj()
-        * V[..., 1:, :, :, :]
-    ).sum(dim=-2)
-
-    relative_phase = _phase_to_positive(
-        overlap,
-        eps,
-    )
-
-    accumulated = torch.cumprod(
-        relative_phase,
-        dim=-3,
-    )
-
-    gauge = torch.cat(
-        (
-            gauge_r0.unsqueeze(-3),
-            gauge_r0.unsqueeze(-3) * accumulated,
-        ),
-        dim=-3,
-    )
+    gauge = torch.cat((gauge_r0.unsqueeze(-3), gauge_r0.unsqueeze(-3) * accumulated), dim=-3)
 
     V_aligned = V * gauge.unsqueeze(-2)
     return V_aligned, gauge
@@ -877,11 +840,8 @@ def align_eigenvector_phases_(
         At eigenvalue crossings or degeneracies, eigenvector matching or
         degenerate-subspace alignment may be required before phase fixing.
     """
-    return V, None
     if V.ndim < 4:
-        raise ValueError(
-            "Expected V with shape [..., R, K, N, N]."
-        )
+        raise ValueError("Expected V with shape [..., R, K, N, N].")
 
     if eps is None:
         eps = 100.0 * torch.finfo(V.real.dtype).eps
@@ -891,42 +851,16 @@ def align_eigenvector_phases_(
     max_v = abs_v.max(dim=-2, keepdim=True).values
     dominant_mask = abs_v >= max_v * (1.0 - eps)
 
-    # among tied components take the last one (|-1> comes last in MaRs order)
     n = abs_v.shape[-2]
     indices = n - 1 - dominant_mask.flip(-2).int().argmax(dim=-2, keepdim=True)
-    dominant = V_r0.gather(
-        dim=-2,
-        index=indices,
-    ).squeeze(-2)
+    dominant = V_r0.gather(dim=-2, index=indices).squeeze(-2)
+    gauge_r0 = _phase_to_positive(dominant, eps)
 
-    gauge_r0 = _phase_to_positive(
-        dominant,
-        eps,
-    )
+    overlap = (V[..., :-1, :, :, :].conj() * V[..., 1:, :, :, :]).sum(dim=-2)
+    relative_phase = _phase_to_positive(overlap, eps)
+    accumulated = torch.cumprod(relative_phase, dim=-3)
 
-    overlap = (
-        V[..., :-1, :, :, :].conj()
-        * V[..., 1:, :, :, :]
-    ).sum(dim=-2)
+    gauge = torch.cat((gauge_r0.unsqueeze(-3), gauge_r0.unsqueeze(-3) * accumulated), dim=-3)
 
-    relative_phase = _phase_to_positive(
-        overlap,
-        eps,
-    )
-
-    accumulated = torch.cumprod(
-        relative_phase,
-        dim=-3,
-    )
-
-    gauge = torch.cat(
-        (
-            gauge_r0.unsqueeze(-3),
-            gauge_r0.unsqueeze(-3) * accumulated,
-        ),
-        dim=-3,
-    )
-
-    # Apply the phase alignment in-place
     V.mul_(gauge.unsqueeze(-2))
     return V, gauge

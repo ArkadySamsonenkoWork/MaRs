@@ -22,7 +22,7 @@ def _get_node_signature(graph: GraphSpinSystem, node_idx: int, batch_idx: tuple)
     """
     n_type = graph.node_types[batch_idx + (node_idx,)].item()
     spin = round(graph.spins[batch_idx + (node_idx,)].item(), 4)
-    comp = graph.components[batch_idx, node_idx, :]
+    comp = graph.components[batch_idx + (node_idx, slice(None))]
     comp_sorted, _ = torch.sort(comp)
     comp_tuple = tuple(round(c.item(), 4) for c in comp_sorted)
 

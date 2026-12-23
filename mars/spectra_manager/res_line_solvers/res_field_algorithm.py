@@ -1,6 +1,10 @@
-import itertools
-from itertools import chain
+from __future__ import annotations
+
+from collections import deque
+from itertools import accumulate
+import math
 import warnings
+from dataclasses import dataclass
 from abc import ABC, abstractmethod
 import typing as tp
 
@@ -8,27 +12,106 @@ import torch
 from torch import nn
 
 from ... import spin_model
+from .extensions import screening_operator
+
+
+_OptionalTensor = tp.Optional[torch.Tensor]
+_Coefficients = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+_NativeScreen = tp.Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+                             _OptionalTensor, _OptionalTensor], torch.Tensor]
+_Diagonalize = tp.Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+_Record = tuple[torch.Tensor, torch.Tensor, torch.Tensor, _OptionalTensor, _OptionalTensor, _OptionalTensor]
+_ResonanceData = tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor],
+                       torch.Tensor, torch.Tensor, _OptionalTensor]
+
+
+@dataclass
+class _SearchDiagnostics:
+    """Record numerical conditions encountered during one interval search.
+
+    :param degenerate: Whether degenerate or nearly degenerate levels were
+        detected at a knot.
+    :param depth_limit: Whether the subdivision depth was exhausted before
+        the Hermite midpoint error satisfied the requested tolerance.
+    """
+
+    degenerate: bool = False
+    depth_limit: bool = False
+
+
+def _warn_search_diagnostics(diagnostics: _SearchDiagnostics) -> None:
+    """Issue each numerical warning once for the complete search.
+
+    :param diagnostics: Numerical conditions recorded during interval subdivision.
+    :return: None.
+    """
+    if diagnostics.degenerate:
+        warnings.warn(
+            "Degenerate or nearly degenerate energy levels were detected at one or more "
+            "magnetic field knots. Resonance-field results may require additional "
+            "convergence checks.\n"
+            "Increase the orientation mesh density, for spherical powder integration, "
+            "consider increasing opt.integration_level. Tighten the resonance-field "
+            "tolerance by decreasing opt.res_field_r_tol, and increase "
+            "opt.res_field_split_max_iterations if necessary.\n"
+            "For time-resolved EPR, check the validity of the rotating-wave approximation "
+            "(RWA), since secularization may be invalid near degenerate levels. Consider "
+            "the kinetic-rate approach (CoupledTimeSpectra) or the direct propagator "
+            "approach (DensityTimeSpectra with populator='propagator' and "
+            "hamiltonian_mode='direct'). For CW spectra, compare results with and without "
+            "secularization (hamiltonian_mode='direct' versus 'secular'), if applicable.",
+            UserWarning,
+            stacklevel=3,
+        )
+    if diagnostics.depth_limit:
+        warnings.warn(
+            "The maximum resonance-field subdivision depth was reached before the "
+            "Hermite midpoint error satisfied the requested tolerance. Resonance-field "
+            "accuracy is not assured for these intervals. Consider increasing "
+            "opt.res_field_split_max_iterations and checking convergence.",
+            UserWarning,
+            stacklevel=3,
+        )
 
 
 class ViewIndexator(nn.Module):
-    def _is_increasing_sequence(self, tensor):
+    def _is_increasing_sequence(self, tensor: torch.Tensor) -> bool:
+        """Check whether the indexes form a consecutive increasing sequence.
+
+        :param tensor: One-dimensional integer index tensor.
+        :return: True if the sequence is consecutive and increasing.
+        """
         if len(tensor) < 2:
             return True
-        return torch.all(tensor[1:] - tensor[:-1] == 1)
+        return bool(torch.all(tensor[1:] - tensor[:-1] == 1))
 
-    def single_indexation(self, indexes: torch.Tensor, args: tp.Sequence[torch.Tensor]):
-        if len(indexes) == args[0].shape[0]:
-            return args
+    def single_indexation(self, indexes: torch.Tensor, args: tp.Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        """Select rows of each tensor. Consecutive indexes are represented by a slice.
 
-        elif self._is_increasing_sequence(indexes):
+        :param indexes: Row indexes.
+        :param args: Sequence of tensors indexed along the first dimension.
+        :return: Tuple of selected tensors, in the order of args.
+        """
+        if not indexes.numel():
+            return tuple(arg[:0] for arg in args)
+
+        if self._is_increasing_sequence(indexes):
             min_idx = indexes[0]
             max_idx = indexes[-1]
-            return (arg[(min_idx-1):max_idx] for arg in args)
+            return tuple(arg[min_idx:max_idx + 1] for arg in args)
 
         else:
-            return (arg.index_select(dim=0, index=indexes) for arg in args)
+            return tuple(arg.index_select(dim=0, index=indexes) for arg in args)
 
-    def double_indexation(self, indexes_1: torch.Tensor, indexes_2: torch.Tensor, args: tp.Sequence[torch.Tensor]):
+    def double_indexation(self, indexes_1: torch.Tensor, indexes_2: torch.Tensor,
+                          args: tp.Sequence[torch.Tensor]) -> tp.Iterator[torch.Tensor]:
+        """Select the first group of rows from the concatenated index selection.
+
+        :param indexes_1: First group of row indexes.
+        :param indexes_2: Second group of row indexes.
+        :param args: Sequence of tensors indexed along the first dimension.
+        :return: Iterator over the tensors selected by indexes_1.
+        """
         idx = torch.cat((indexes_1, indexes_2), dim=0)
         n_1 = indexes_1.numel()
         reordered_array = self.single_indexation(idx, args)
@@ -36,2004 +119,1612 @@ class ViewIndexator(nn.Module):
         return (reordered[:n_1] for reordered in reordered_array)
 
 
+def _degenerate_blocks(same: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Identify groups of adjacent degenerate energy levels.
+
+    :param same: Boolean mask indicating whether adjacent energy
+        levels belong to the same group, shape [N, K - 1].
+    :return: Group indexes with shape [N, K] and a Boolean
+        block mask with shape [N, K, K].
+    """
+    starts = torch.cat((torch.zeros_like(same[:, :1]), ~same), dim=-1)
+    group = starts.cumsum(dim=-1)
+    block = group.unsqueeze(-1) == group.unsqueeze(-2)
+    return group, block
+
+
+def _reverse_blocks(values: torch.Tensor, same: torch.Tensor) -> torch.Tensor:
+    """Reverse the order of values within each degenerate group.
+
+    :param values: Values ordered within each group, shape [N, K].
+    :param same: Boolean mask of adjacent degenerate levels,
+        shape [N, K - 1].
+    :return: Values in reversed order within each group,
+        shape [N, K].
+    """
+    dim = values.shape[-1]
+    levels = torch.arange(dim, device=values.device)
+
+    edge = torch.ones_like(same[:, :1])
+    starts = torch.cat((edge, ~same), dim=-1)
+    ends = torch.cat((~same, edge), dim=-1)
+    first = torch.where(starts, levels, 0).cummax(dim=-1).values
+    last = torch.where(ends, levels, dim)
+    last = last.flip(-1).cummin(dim=-1).values.flip(-1)
+    return values.gather(-1, first + last - levels)
+
+
 class BaseEigenSolver(nn.Module, ABC):
     @abstractmethod
-    def forward(self, F: torch.Tensor, G: torch.Tensor, B: torch.Tensor):
-        """Compute only eigenvalues for H = F + G * B.
+    def forward(self, Hamiltonian: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Calculate the eigenvalues and eigenvectors of a Hermitian Hamiltonian.
 
-        :param F: Field-free Hamiltonian part, shape [..., K, K].
-        :param G: Field-dependent Hamiltonian part, shape [..., K, K].
-        :param B: Magnetic field at which to compute eigenvalues, shape [..., L].
-        :return: Tuple of (eigenvalues, eigenvectors).
+        :param Hamiltonian: Hermitian Hamiltonian, shape [..., K, K].
+        :return: Calculated eigenvalues and eigenvectors.
         """
         pass
 
     @abstractmethod
-    def compute_eigenvalues(self, F: torch.Tensor, G: torch.Tensor, B: torch.Tensor):
-        """Compute only eigenvalues for H = F + G * B.
+    def compute_eigenvalues(self, F: torch.Tensor, G: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+        """Calculate the eigenvalues of H(B) = F + B * G without eigenvectors.
 
-        :param F: Field-free Hamiltonian part, shape [..., K, K].
-        :param G: Field-dependent Hamiltonian part, shape [..., K, K].
-        :param B: Magnetic field at which to compute eigenvalues, shape [..., L].
-        :return: Eigenvalues.
+        :param F: Field-independent part of the Hamiltonian, shape [N, K, K] (or broadcastable at the public interface).
+        :param G: Field-dependent Hamiltonian coefficient, broadcastable with F.
+        :param B: Magnetic field, broadcastable with the Hamiltonian.
+        :return: Calculated eigenvalues in ascending order.
         """
         pass
 
+
 class EighEigenSolver(BaseEigenSolver):
-    """Default eigen solver based on torch.linalg.eigh.
-
-    Inside a degenerate (or nearly degenerate) eigenspace the basis is fixed canonically: each degenerate
-    block of eigenvectors is rotated to the eigenbasis of a fixed generic Hermitian matrix projected onto
-    this block. Hence the same eigenspace has the same basis at different magnetic fields, which is required
-    for the interpolation of eigenvectors between the ends of a field interval.
+    """Default eigensystem solver based on torch.linalg.eigh.
     """
-    def __init__(self, degeneracy_rel_tol: float = 1e-9):
+    def forward(self, Hamiltonian: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Calculate the eigenvalues and eigenvectors of a Hermitian Hamiltonian.
+
+                :param Hamiltonian: Hermitian Hamiltonian, shape [..., K, K].
+                :return: Eigenvalues in ascending order and corresponding
+                    eigenvectors stored in columns.
+                """
+        return torch.linalg.eigh(Hamiltonian)
+
+    def compute_eigenvalues(self, F: torch.Tensor, G: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+        """Calculate the eigenvalues of H(B) = F + B * G without eigenvectors.
+
+        :param F: Field-independent part of the Hamiltonian, shape [N, K, K] (or broadcastable at the public interface).
+        :param G: Field-dependent Hamiltonian coefficient, broadcastable with F.
+        :param B: Magnetic field, broadcastable with the Hamiltonian.
+        :return: Calculated eigenvalues in ascending order.
         """
-        :param degeneracy_rel_tol: Relative tolerance of degeneracy. Two neighbouring eigenvalues are treated
-            as degenerate if their difference is smaller than degeneracy_rel_tol * max(|E|).
-        """
-        super().__init__()
-        self.degeneracy_rel_tol = degeneracy_rel_tol
-        self._aux_cache = {}
-
-    def _aux_operator(self, K: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-        """Fixed generic Hermitian matrix used to define the basis inside degenerate eigenspaces.
-
-        :param K: The dimension of the spin system
-        :param dtype: dtype of eigenvectors
-        :param device: device of eigenvectors
-        :return: Hermitian matrix with the shape [K, K]. It is the same for every call with the same arguments.
-        """
-        key = (K, dtype, device)
-        if key not in self._aux_cache:
-            gen = torch.Generator().manual_seed(12345)
-            X = torch.randn(K, K, generator=gen, dtype=torch.float64)
-            if dtype.is_complex:
-                X = torch.complex(X, torch.randn(K, K, generator=gen, dtype=torch.float64))
-            X = 0.5 * (X + X.conj().T)
-            self._aux_cache[key] = X.to(dtype=dtype, device=device)
-        return self._aux_cache[key]
-
-    def forward(self, Hamiltonian: torch.Tensor):
-        """Compute eigenvalues and eigenvectors of the Hamiltonian.
-
-        :param Hamiltonian: Hamiltonian matrices with the shape [..., K, K]
-        :return: Tuple of (eigenvalues, eigenvectors).
-            eigenvalues in the ascending order with the shape [..., K],
-            eigenvectors with the shape [..., K, K], the last dimension enumerates the levels.
-            Degenerate blocks of eigenvectors are rotated to the canonical basis.
-        """
-        vals, vecs = torch.linalg.eigh(Hamiltonian)
-        scale = vals.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
-        is_deg = (vals[..., 1:] - vals[..., :-1]) < self.degeneracy_rel_tol * scale
-        if not bool(is_deg.any()):
-            return vals, vecs
-        group = torch.cumsum(
-            torch.cat([torch.zeros_like(is_deg[..., :1]), ~is_deg], dim=-1).to(vals.dtype), dim=-1)
-        same_block = group.unsqueeze(-1) == group.unsqueeze(-2)
-        X = self._aux_operator(vals.shape[-1], vecs.dtype, vecs.device)
-        A = vecs.conj().transpose(-1, -2) @ X @ vecs
-        A = torch.where(same_block, A, torch.zeros_like(A))
-        A = A + torch.diag_embed((group * 10.0 * (X.abs().sum() + 1.0)).to(A.dtype))
-        _, W = torch.linalg.eigh(A)
-        return vals, vecs @ W
-
-    def compute_eigenvalues(self, F: torch.Tensor, G: torch.Tensor, B: torch.Tensor):
         return torch.linalg.eigvalsh(F + G * B)
 
 
-# IT WAS BE REBUILDED
 def has_sign_change(res_low: torch.Tensor, res_high: torch.Tensor) -> torch.Tensor:
-    """Calculate the criteria that delta_1N < resonance_frequency.
+    """Check Eq. (13) of Stoll and Schweiger (2003) for all state pairs.
 
-    :param res_low: resonance function for the lower magnetic field in the interval. The shape is [..., num_pairs],
-    where K is spin system dimension
-    :param res_high: resonance function for the higher magnetic field in the interval. The shape is [..., num_pairs],
-    where K is spin system dimension
-    :return: mask with the shape [...]. If the value is True, the resonance function changes
-    sign and segment can ve bisected further
+    An interval is retained if R_uv(B_low) * R_uv(B_high) <= 0
+    for at least one pair. Direct sign comparisons avoid multiplication overflow.
+
+    :param res_low: Resonance function at the lower field, shape [..., num_pairs].
+    :param res_high: Resonance function at the upper field, shape [..., num_pairs].
+    :return: Boolean mask with shape [...]; True indicates at least one sign change.
     """
-    mask = ((res_low * res_high) <= 0).any(dim=(-1))
+    mask = (((res_low <= 0) & (res_high >= 0)) |
+            ((res_low >= 0) & (res_high <= 0))).any(dim=-1)
     return mask
 
 
-def has_rapid_variation(res_low: torch.Tensor, res_high: torch.Tensor,
-                            deriv_max: torch.Tensor, B_low: torch.Tensor, B_high: torch.Tensor) -> torch.Tensor:
-    """Calculate the criteria that delta_1N < resonance_frequency.
+def has_rapid_variation(res_low: torch.Tensor, res_high: torch.Tensor, derivative_max: torch.Tensor,
+                        B_low: torch.Tensor, B_high: torch.Tensor) -> torch.Tensor:
+    """Check the resonance exclusion criterion of Eq. (15) of Stoll and Schweiger (2003).
 
-    :param res_low: resonance function for the lower magnetic field in the interval. The shape is [..., num_pairs],
-    where K is spin system dimension
-    :param res_high: resonance function for the higher magnetic field in the interval. The shape is [..., num_pairs],
-    where K is spin system dimension
-    :param deriv_max: It is a maxima of energy derevative En'(infinity).
-    The calculations can be found in original article. The shape is [...]
-    :param B_low: It is minima magnetic field of the interval. The shape is [..., 1, 1]
-    :param B_high: It is maxima magnetic field of the interval. The shape is [..., 1, 1]
-    :return: mask with the shape [...]. If the value is True, the segment could be bisected further.
+    With lambda = max |dE_u/dB| and delta_B = B_high - B_low,
+    a resonance cannot be excluded if |(R_low + R_high)/2| <= lambda * delta_B.
+
+    :param res_low: Resonance function at the lower field, shape [..., num_pairs].
+    :param res_high: Resonance function at the upper field, shape [..., num_pairs].
+    :param derivative_max: Maximum absolute state energy derivative lambda, shape [...].
+    :param B_low: Lower magnetic field, shape [..., 1, 1].
+    :param B_high: Upper magnetic field, shape [..., 1, 1].
+    :return: Boolean mask, shape [...].
     """
-    threshold = (deriv_max * (B_high - B_low).squeeze(dim=(-2, -1))).unsqueeze(-1)
+    threshold = (derivative_max * (B_high - B_low).squeeze(dim=(-2, -1))).unsqueeze(-1)
     mask = (((res_low + res_high) / 2).abs() <= threshold).any(dim=(-1))
     return mask
 
 
-# Must me rebuild to speed up.
-# 1) After each while iteration, it is possible to stack intervals to make bigger batches
-# 2) Also, it is possible to stack all lists of tensor to one stack to increase the speed.
-# 3) Maybe, it is better to avoid storing of deriv_max at the list and use indexes every time
-# 4) converged_mask.any(). I have calculated the eigen_val and eigen_vec at the mid magnetic field.
-# 5) Think about parallelogram point form the article. The resonance can not be excluded!!!!
-# 6) Может, нужно всё NAN покрывать...
-# 7) Возможно, где-то нужно добавить clone.
-# 8) Возможно, стоит делить интервал не на две части, а искать точки разделения по полиному третьей степени.
-# 9) Например, выбирать 10 точек и смотреть, где функция меняет знак.
-# 10) Если дельта_1N < u0, то корень может быть только один. И резонансная функция меняет знак.
-# Если дельта_1N >= u0, то корней может быть несколько, а может и не быть.
-# But it doesn't mean that it must be.
-# I can split the interval one more time. It can speed up the further calculations at next functions.
-# 11) Нужно сделать один базовый класс и относледоваться от него. Разделить алгоритм на случай,
-# когда baseline_sign всегда положительная или отрицательная
-# 12) A + xB. Можно вынести все ядерные взаимодействия в отдельную матрицу и из-за этого ускорить вычисления.
-# 13) При иттерации по батчам можно ввести распаралеливание на процессоре
-# 14) Изменить способо обработки случая and. Сейчас там формируется два отдельных батча.
-# 15) triu_indices - можно посчитать только один раз и потом не пересчитывать
-# Можно ввести ещё одну размерность.
+class _Knot(tp.NamedTuple):
+    field: torch.Tensor
+    energies: torch.Tensor
+    vectors: torch.Tensor
+    derivatives_left: torch.Tensor
+    derivatives_right: torch.Tensor
+    degenerate: torch.Tensor
+
+    def select(self, rows: torch.Tensor) -> _Knot:
+        """Select an ordered subset of rows of the knot. The full ordered selection reuses the knot.
+
+        :param rows: Row indexes of the current intervals.
+        :return: Knot with the selected rows.
+        """
+        if rows.numel() == self.field.numel():
+            return self
+        return _Knot(*(value.index_select(0, rows) for value in self))
+
+
+_IntervalBatch = tuple[_Knot, _Knot, torch.Tensor, int]
+
+
+def _transition_detuning(energies: torch.Tensor, lower: torch.Tensor, upper: torch.Tensor,
+                         frequency: torch.Tensor) -> torch.Tensor:
+    """Calculate R_uv(B) = E_v(B) - E_u(B) - frequency for the selected state pairs.
+
+    :param energies: Sorted state energies, shape [N, K].
+    :param lower: Lower state indexes, shape [num_pairs].
+    :param upper: Upper state indexes, shape [num_pairs].
+    :param frequency: Scalar resonance frequency, in the same units as the energies.
+    :return: Calculated resonance functions, shape [N, num_pairs].
+    """
+    return energies.index_select(1, upper).sub_(energies.index_select(1, lower)).sub_(frequency)
+
+
+def _candidate_mask(a: torch.Tensor, b: torch.Tensor, frequency: tp.Union[torch.Tensor, float],
+                    bound: _OptionalTensor, loop: _OptionalTensor) -> torch.Tensor:
+    """Check each state pair for a sign change and, when applicable, rapid variation.
+
+    For looping rows, retain a pair if |a + b| <= bound + margin,
+    where bound = 2 * lambda * (B_high - B_low). The margin accounts for rounding.
+    A sign change is always retained.
+
+    :param a: Resonance function at the lower endpoint, shape [N, num_pairs].
+    :param b: Resonance function at the upper endpoint, shape [N, num_pairs].
+    :param frequency: Scalar resonance frequency, in the same units as the energies.
+    :param bound: Optional transition energy variation bound 2*lambda*delta_B, shape [N].
+    :param loop: Optional Boolean flags indicating possible looping transitions, shape [N].
+    :return: Boolean candidate mask with shape [N, num_pairs].
+    """
+    valid = ((a <= 0) & (b >= 0)).logical_or_((a >= 0) & (b <= 0))
+    if loop is not None:
+        limit = a.abs().add_(b.abs()).add_(frequency).mul_(8 * torch.finfo(a.dtype).eps)
+        limit.add_(bound[:, None])
+        valid.logical_or_(loop[:, None] & ((a + b).abs_() <= limit))
+    return valid
+
+
+def _native_mask_operator(name: str, energies: torch.Tensor) -> tp.Optional[_NativeScreen]:
+    """Return the optional native screening operator for the tensor device and dtype.
+
+    :param name: Name of the native screening operator.
+    :param energies: Sorted state energies, shape [N, K].
+    :return: Native screening callable, or None if unavailable.
+    """
+    if energies.real.dtype in (torch.float32, torch.float64):
+        return screening_operator(name, energies.device)
+    return None
+
 
 class BaseResonanceIntervalSolver(nn.Module, ABC):
-    """Base class for algorithm of resonance interval search."""
-    def __init__(self, spin_dim: int,
-                 eigen_finder: tp.Optional[BaseEigenSolver] = EighEigenSolver(), r_tol: float = 1e-5,
-                 max_iterations: float = 20,
-                 device: torch.device = torch.device("cpu"), dtype: torch.dtype = torch.float32):
-        """
-        :param spin_dim: The dimension of a spin system
-        :param eigen_finder: The class to find eigen values and eigen vectors
-        :param r_tol: relative tolerance of res-field sector computations
-        :param max_iterations: maximum iterations of sectors splitting
-        :param device:
-        :param dtype:
+    """Bisect field intervals and reuse the eigensystem and energy derivatives at each knot."""
+
+    def __init__(self, spin_dim: int, eigen_finder: tp.Optional[BaseEigenSolver] = None,
+                 r_tol: float = 1e-05, max_iterations: int = 20,
+                 device: torch.device = torch.device('cpu'), dtype: torch.dtype = torch.float32) -> None:
+        """Initialize the common adaptive interval solver.
+
+        :param spin_dim: Dimension K of the spin system.
+        :param eigen_finder: Optional eigensystem solver; None selects EighEigenSolver.
+        :param r_tol: Relative tolerance of the Hermite interpolation error.
+        :param max_iterations: Maximum subdivision depth.
+        :param device: Device of the solver buffers.
+        :param dtype: Real floating-point dtype of the tolerance.
         """
         super().__init__()
-        self.eigen_finder = eigen_finder
-        self.r_tol = torch.tensor(r_tol, dtype=dtype, device=device)
-        self.max_iterations = torch.tensor(max_iterations)
-        self.spin_dim = spin_dim
-        self._triu_indices = torch.triu_indices(spin_dim, spin_dim, offset=1, device=device)
+        self.eigen_finder = EighEigenSolver() if eigen_finder is None else eigen_finder
+        self.register_buffer("r_tol", torch.tensor(r_tol, dtype=dtype, device=device), persistent=False)
+        self.register_buffer("_triu_indices", torch.triu_indices(spin_dim, spin_dim, 1, device=device),
+                             persistent=False)
+        self.max_iterations = int(max_iterations)
 
-    def _compute_resonance_functions(self, eig_values_low: torch.Tensor, eig_values_high: torch.Tensor,
-                                    resonance_frequency: torch.Tensor) -> (torch.Tensor, torch.Tensor):
-        """Calculate the resonance functions for eig_values.
+    @staticmethod
+    def _degenerate_derivatives(
+            vectors: torch.Tensor,
+            product: torch.Tensor,
+            rows: torch.Tensor,
+            same: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Calculate one-sided derivatives within degenerate subspaces.
 
-        :param eig_values_low: energies in the ascending order at B_low magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param eig_values_high: energies in the ascending order at B_high magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param resonance_frequency: resonance frequency. The shape is []
-        :return: Resonance functions for left and right fields
+        The eigenvalues of V_d^H Gz V_d determine the first-order
+        energy corrections within each degenerate subspace V_d.
+        Their ascending and descending orders give the right and
+        left derivatives, respectively.
+
+        :param vectors: Eigenvectors in columns, shape [N, K, K].
+        :param product: Product Gz @ vectors, shape [N, K, K].
+        :param rows: Indexes of rows containing degenerate levels,
+            shape [M].
+        :param same: Adjacent degeneracy mask for the selected rows,
+            shape [M, K - 1].
+        :return: Left and right derivatives, each with shape [M, K].
         """
+        group, block = _degenerate_blocks(same)
 
-        u, v = self._triu_indices
+        projected = (vectors.index_select(0, rows).mH @ product.index_select(0, rows))
+        projected = projected.masked_fill(~block, 0)
+        radius = projected.abs().sum(dim=-1).amax(dim=-1, keepdim=True)
+        shift = group * (2 * radius + 1)
+        projected.diagonal(dim1=-2, dim2=-1).add_(shift)
+        right = torch.linalg.eigvalsh(projected) - shift
+        left = _reverse_blocks(right, same)
 
-        eig_values_high_expanded = eig_values_high.unsqueeze(-2)
-        eig_values_low_expanded = eig_values_low.unsqueeze(-2)
+        return left, right
 
-        res_low =\
-            (eig_values_low_expanded[..., v] - eig_values_low_expanded[..., u]).squeeze(
-                -2) - resonance_frequency
-        res_high =\
-            (eig_values_high_expanded[..., v] - eig_values_high_expanded[..., u]).squeeze(
-                -2) - resonance_frequency
-        return res_low, res_high
+    def _compute_derivative(
+            self,
+            vectors: torch.Tensor,
+            energies: torch.Tensor,
+            zeeman: torch.Tensor,
+            diagnostics: tp.Optional[_SearchDiagnostics] = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Calculate the left and right derivatives of the sorted energy levels.
 
-    def _has_monotonically_rule(self, eig_values_low: torch.Tensor, eig_values_high: torch.Tensor,
-                               resonance_frequency: torch.Tensor) -> torch.Tensor:
-        """Calculate the criteria that delta_1N < resonance_frequency.
+        For a nondegenerate level, E_u'(B) = <u|Gz|u> (Hellmann-Feynman theorem).
+        For a degenerate subspace V_d, first-order perturbation theory gives
+        M_d = V_d^H Gz V_d and E_i(B + dB) = E_d + gamma_i*dB + O(dB**2),
+        where gamma_i are the eigenvalues of M_d in ascending order.
+        The right derivatives are gamma_i, the left derivatives are gamma_(m-1-i)
+        within a subspace of dimension m, because dB < 0 reverses energy ordering.
 
-        :param eig_values_low: energies in the ascending order at B_low magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param eig_values_high: energies in the ascending order at B_high magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param resonance_frequency: the resonance frequency. The shape is []
-        :return:  mask with the shape [...]. If the value is True, the segment could be bisected further.
+        To diagonalize all groups at once, form the block diagonal matrix M and
+        R = max_i sum_j |M_ij|. Its eigenvalues lie in [-R, R]. Add k*C to
+        each diagonal element of group k, with C = 2*R + 1. The shifted spectra
+        lie in [k*C-R, k*C+R] and do not overlap. Subtract the same shifts from
+        the sorted eigenvalues to recover the derivatives in group order.
+        The treatment of distinct energies within the degeneracy tolerance is approximate.
+
+        :param vectors: Eigenvectors in columns, shape [N, K, K].
+        :param energies: Sorted state energies, shape [N, K].
+        :param zeeman: Field-dependent Hamiltonian coefficient, shape [N, K, K].
+        :param diagnostics: Optional search diagnostics updated when degeneracy is detected.
+        :return: Left derivatives, right derivatives and Boolean degeneracy flags, each shape [N, K].
         """
-        res_1N = eig_values_high[..., -1] - eig_values_high[..., 0] - resonance_frequency
-        return res_1N >= 0
+        product = zeeman @ vectors
+        right = (vectors.conj() * product).sum(dim=-2).real.contiguous()
+        scale = energies.abs().amax(dim=-1, keepdim=True).clamp_min(1)
+        tolerance = 8 * torch.finfo(energies.dtype).eps * scale
+        same = energies.diff(dim=-1) <= tolerance
+        rows = same.any(dim=-1).nonzero(as_tuple=True)[0]
+        degenerate = torch.zeros_like(energies, dtype=torch.bool)
+        if not rows.numel():
+            return right, right, degenerate
+        if diagnostics is not None:
+            diagnostics.degenerate = True
+        degenerate[:, :-1] = same
+        degenerate[:, 1:] |= same
+        left = right.clone()
+        left[rows], right[rows] = self._degenerate_derivatives(vectors, product, rows, same.index_select(0, rows))
+        return left, right, degenerate
 
-    def check_resonance(self, eig_values_low: torch.Tensor, eig_values_high: torch.Tensor,
-                        B_low: torch.Tensor, B_high: torch.Tensor, resonance_frequency: torch.Tensor,
-                        baseline_sign: tp.Optional[torch.Tensor], derivative_max: tp.Optional[torch.Tensor]):
-        """Check the presence of the resonance at the interval for the general
-        case.
+    def _knot(self, F: torch.Tensor, Gz: torch.Tensor, field: torch.Tensor,
+              diagnostics: tp.Optional[_SearchDiagnostics] = None) -> _Knot:
+        """Diagonalize H(B) = F + B*Gz and store the eigensystem and one-sided energy derivatives.
 
-        :param eig_values_low: energies in the ascending order at B_low magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param eig_values_high: energies in the ascending order at B_high magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param B_low: It is minima magnetic field of the interval. The shape is [..., 1, 1]
-        :param B_high: It is maxima magnetic field of the interval. The shape is [..., 1, 1]
-        It is needed to choose the test-criteria.  The shape is [...]
-        :param resonance_frequency: The resonance frequency.
-        :return: mask with the shape [...].  If it is true, the interval could be bisected further
+        :param F: Field-independent part of the Hamiltonian, shape [N, K, K] (or broadcastable at the public interface).
+        :param Gz: Zeeman interaction coefficient along z, with the same shape as F and units of frequency per field.
+        :param field: Magnetic field at the knot, shape [N].
+        :param diagnostics: Optional search diagnostics shared by all knots.
+        :return: Calculated knot containing field, energies, eigenvectors and derivatives.
         """
-        mask_monotonically = self._has_monotonically_rule(
-            eig_values_low, eig_values_high, resonance_frequency)  # [...]
-        mask_loop_dependant = self.loop_dependant_mask(eig_values_low, eig_values_high, B_low, B_high,
-                                                       resonance_frequency, baseline_sign, derivative_max)
-        return torch.logical_and(mask_monotonically, mask_loop_dependant)
+        energies, vectors = self.eigen_finder(torch.addcmul(F, Gz, field[:, None, None]))
+        return _Knot(field, energies, vectors, *self._compute_derivative(vectors, energies, Gz, diagnostics))
+
+    @staticmethod
+    def _has_monotonically_rule(low: torch.Tensor, high: torch.Tensor, frequency: torch.Tensor) -> torch.Tensor:
+        """Check whether the total energy splitting permits a resonance in the interval.
+
+        Define Delta_1N(B) = E_N(B) - E_1(B). Since E_N is convex and E_1
+        is concave for H(B) = F + B*Gz, Delta_1N is convex. For 0 <= t <= 1,
+        B = (1-t)*B_low + t*B_high,
+        Delta_1N(B) <= (1-t)*Delta_1N(B_low) + t*Delta_1N(B_high)
+                     <= max(Delta_1N(B_low), Delta_1N(B_high)).
+
+        If this maximum is smaller than the resonance frequency, no state pair
+        can satisfy E_v(B) - E_u(B) = frequency. For time reversal invariant F
+        and time reversal odd Gz, Delta_1N is even and nondecreasing for B >= 0.
+        The test then reduces to the right endpoint criterion in Section 4.1 of
+        Stoll and Schweiger (2003). A numerical margin is used at the boundary.
+
+        :param low: Sorted energies at the lower magnetic field, shape [N, K].
+        :param high: Sorted energies at the upper magnetic field, shape [N, K].
+        :param frequency: Scalar resonance frequency, in the same units as the energies.
+        :return: Boolean mask [N]; True means a resonance cannot be excluded by total splitting.
+        """
+        width_low = low[:, -1] - low[:, 0]
+        width_high = high[:, -1] - high[:, 0]
+        margin = 8 * torch.finfo(low.dtype).eps * torch.maximum(
+            torch.maximum(low[:, 0].abs(), low[:, -1].abs()), torch.maximum(high[:, 0].abs(), high[:, -1].abs())).clamp_min(1)
+        return torch.maximum(width_low, width_high) >= frequency - margin
+
+    def _screen_rows(self, low: torch.Tensor, high: torch.Tensor, frequency: torch.Tensor,
+                     bound: _OptionalTensor, loop: _OptionalTensor, native: tp.Optional[_NativeScreen]) -> torch.Tensor:
+        """Check whether at least one state pair in each row satisfies the resonance criteria.
+
+        :param low: Sorted energies at the lower magnetic field, shape [N, K].
+        :param high: Sorted energies at the upper magnetic field, shape [N, K].
+        :param frequency: Scalar resonance frequency, in the same units as the energies.
+        :param bound: Optional transition energy variation bound 2*lambda*delta_B, shape [N].
+        :param loop: Optional Boolean flags indicating possible looping transitions, shape [N].
+        :param native: Optional native screening operator; None selects PyTorch.
+        :return: Boolean mask with shape [N]; True indicates at least one candidate pair.
+        """
+        if native is not None:
+            native_bound = None if bound is None else bound.to(low.dtype)
+            return native(low, high, self._triu_indices, frequency.to(low.dtype), native_bound, loop)
+        lower, upper = self._triu_indices
+        a = _transition_detuning(low, lower, upper, frequency)
+        b = _transition_detuning(high, lower, upper, frequency)
+        return _candidate_mask(a, b, frequency, bound, loop).any(dim=-1)
+
+    def _active_rows(self, low: torch.Tensor, high: torch.Tensor, span: torch.Tensor,
+                     frequency: torch.Tensor, loop: _OptionalTensor, derivatives: _OptionalTensor,
+                     native: tp.Optional[_NativeScreen]) -> torch.Tensor:
+        """Apply the total splitting criterion before testing individual state pairs.
+
+        :param low: Sorted energies at the lower magnetic field, shape [N, K].
+        :param high: Sorted energies at the upper magnetic field, shape [N, K].
+        :param span: Field interval width, shape [N].
+        :param frequency: Scalar resonance frequency, in the same units as the energies.
+        :param loop: Optional Boolean flags indicating possible looping transitions, shape [N].
+        :param derivatives: Optional maximum absolute state energy derivative lambda, shape [N].
+        :param native: Optional native screening operator; None selects PyTorch.
+        :return: Boolean mask with shape [N]; True indicates at least one candidate pair.
+        """
+        possible = self._has_monotonically_rule(low, high, frequency)
+        indices = possible.nonzero(as_tuple=True)[0]
+        if not indices.numel():
+            return possible
+        if indices.numel() == low.shape[0]:
+            return self.loop_dependant_mask(low, high, span, frequency, loop, derivatives, native)
+        flags = None if loop is None else loop[indices]
+        bounds = None if derivatives is None else derivatives[indices]
+        possible[indices] = self.loop_dependant_mask(
+            low[indices], high[indices], span[indices], frequency, flags, bounds, native)
+        return possible
 
     @abstractmethod
-    def loop_dependant_mask(self, eig_values_low, eig_values_high, B_low, B_high, resonance_frequency,
-                            baseline_sign: tp.Optional[torch.Tensor], derivative_max: tp.Optional[torch.Tensor]):
-        """Compute a mask based on loop-dependent resonance conditions."""
+    def loop_dependant_mask(self, low: torch.Tensor, high: torch.Tensor, span: torch.Tensor,
+                            frequency: torch.Tensor, loop: _OptionalTensor, derivatives: _OptionalTensor,
+                            native: tp.Optional[_NativeScreen]) -> torch.Tensor:
+        """Check the resonance criterion appropriate to the interval solver.
+
+        :param low: Sorted energies at the lower magnetic field, shape [N, K].
+        :param high: Sorted energies at the upper magnetic field, shape [N, K].
+        :param span: Field interval width, shape [N].
+        :param frequency: Scalar resonance frequency, in the same units as the energies.
+        :param loop: Optional Boolean flags indicating possible looping transitions, shape [N].
+        :param derivatives: Optional maximum absolute state energy derivative lambda, shape [N].
+        :param native: Optional native screening operator; None selects PyTorch.
+        :return: Boolean mask with shape [N]; True indicates at least one candidate pair.
+        """
         pass
 
-    def _compute_derivative(self, eigen_vector: torch.Tensor, eig_values: torch.Tensor,
-                            G: torch.Tensor, deg_tol: float = 1e-10):
+    def _initial_knots(self, F: torch.Tensor, Gz: torch.Tensor,
+                       B_low: torch.Tensor, B_high: torch.Tensor,
+                       diagnostics: tp.Optional[_SearchDiagnostics] = None
+                       ) -> tuple[_Knot, _Knot]:
+        """Calculate the eigensystems and one-sided energy derivatives at both endpoints.
+
+        H(B) = F + B*Gz. Both endpoint Hamiltonian batches are diagonalized
+        in one eigensolver call with input shape [2, N, K, K].
+
+        :param F: Field-independent Hamiltonian, shape [N, K, K].
+        :param Gz: Zeeman coefficient, shape [N, K, K], in energy per field.
+        :param B_low: Lower magnetic fields, shape [N].
+        :param B_high: Upper magnetic fields, shape [N].
+        :param diagnostics: Optional search diagnostics.
+        :return: Lower and upper endpoint knots.
         """
-        Derivatives of energies wrt B (Feynman-Hellmann), resolved for
-        (near-)degenerate levels via first-order degenerate perturbation theory.
+        fields = torch.stack((B_low, B_high))
+        energies, vectors = self.eigen_finder(
+            torch.addcmul(F.unsqueeze(0), Gz.unsqueeze(0), fields[..., None, None]))
+        low = _Knot(B_low, energies[0], vectors[0],
+                    *self._compute_derivative(vectors[0], energies[0], Gz, diagnostics))
+        high = _Knot(B_high, energies[1], vectors[1],
+                     *self._compute_derivative(vectors[1], energies[1], Gz, diagnostics))
+        return low, high
 
-        :param eigen_vector: eigenvectors, [..., K, K]
-        :param eig_values: corresponding eigenvalues, ascending order, [..., K]
-        :param G: field-dependent part of H, [..., K, K]
-        :param deg_tol: eigenvalue gap below which levels are treated as degenerate
+    def _evaluate_midpoint(self, low: _Knot, high: _Knot, rows: torch.Tensor,
+                           F: torch.Tensor, Gz: torch.Tensor, tolerance: torch.Tensor,
+                           depth: int, diagnostics: tp.Optional[_SearchDiagnostics]
+                           ) -> tuple[_Knot, torch.Tensor]:
+        """Calculate the midpoint knot and test the Hermite interpolation error.
+
+        For delta_B = B_high - B_low, calculate
+        B_mid = B_low + delta_B/2 and the energy estimate
+        E_est = (E_low + E_high)/2 + delta_B*(E_low'_right - E_high'_left)/8.
+        The midpoint error is epsilon = 2*max_u |E_est,u - E_mid,u|
+        (Eqs. 9-12 of Stoll and Schweiger, 2003).
+        An interval satisfies the error criterion when epsilon <= tolerance.
+        Intervals without a separately representable midpoint are also terminal.
+        The depth-limit diagnostic records failure of the error criterion
+        before testing midpoint representability.
+
+        :param low: Lower endpoint knot of the current interval batch.
+        :param high: Upper endpoint knot of the current interval batch.
+        :param rows: Hamiltonian row indexes of the current intervals, shape [M].
+        :param F: Field-independent Hamiltonian, shape [N, K, K].
+        :param Gz: Zeeman coefficient, shape [N, K, K].
+        :param tolerance: Scalar energy error tolerance r_tol*frequency.
+        :param depth: Current subdivision depth.
+        :param diagnostics: Optional search diagnostics.
+        :return: Midpoint knot and Boolean convergence mask, shape [M].
         """
-        tmp = torch.matmul(G, eigen_vector)
-        G_full = torch.conj(eigen_vector).transpose(-2, -1) @ tmp
-        deriv = G_full.diagonal(dim1=-2, dim2=-1).real.clone()
+        width = high.field - low.field
+        midpoint = low.field + width / 2
+        middle = self._knot(F.index_select(0, rows), Gz.index_select(0, rows), midpoint, diagnostics)
+        estimate = torch.addcmul((low.energies + high.energies) / 2, width[:, None] / 8,
+                                 low.derivatives_right - high.derivatives_left)
+        converged = (2 * (estimate - middle.energies).abs()).amax(dim=-1) <= tolerance
+        if (depth >= self.max_iterations and diagnostics is not None
+                and not diagnostics.depth_limit):
+            diagnostics.depth_limit = bool((~converged).any())
+        converged |= (midpoint <= low.field) | (midpoint >= high.field)
+        return middle, converged
 
-        gap = eig_values[..., 1:] - eig_values[..., :-1]
-        deg = gap < deg_tol
-        if deg.any():
-            warnings.warn(
-                "Near-degenerate energy levels were detected in this spin system. "
-                "Resonance-field results may require additional convergence checks.\n"
-                "Increase the orientation mesh density; for spherical powder integration, "
-                "consider increasing opt.integration_level. Tighten the resonance-field "
-                "tolerance by decreasing opt.res_field_r_tol (a larger value is less "
-                "accurate), and increase opt.res_field_split_max_iterations if necessary.\n"
-                "For time-resolved EPR, the rotating-wave approximation (RWA) may be "
-                "unreliable because secularization can become invalid near degenerate "
-                "levels. Prefer the kinetic-rate approach (CoupledTimeSpectra) or the "
-                "direct propagator approach (DensityTimeSpectra with "
-                "populator='propagator' and hamiltonian_mode='direct'). Alternatively, "
-                "compare CW spectra with and without secularization "
-                "(hamiltonian_mode='direct' versus 'secular').",
-                UserWarning,
-                stacklevel=2,
-            )
-            a = deriv[..., :-1]
-            d = deriv[..., 1:]
-            b = torch.diagonal(G_full, offset=1, dim1=-2, dim2=-1)  # <i|G|i+1>
-            b_abs2 = b.real ** 2 + b.imag ** 2 if torch.is_complex(b) else b ** 2
+    def _split_pending_intervals(self, low: _Knot, middle: _Knot, high: _Knot,
+                                 rows: torch.Tensor, pending: _OptionalTensor,
+                                 frequency: torch.Tensor, loop: _OptionalTensor,
+                                 derivatives: _OptionalTensor, native: tp.Optional[_NativeScreen],
+                                 depth: int) -> list[_IntervalBatch]:
+        """Screen the two halves of each pending interval for possible resonances.
 
-            mean = 0.5 * (a + d)
-            half_gap = torch.sqrt((0.5 * (a - d)) ** 2 + b_abs2)
-            low2, high2 = mean - half_gap, mean + half_gap
-            deriv[..., :-1] = torch.where(deg, low2, a)
-            deriv[..., 1:] = torch.where(deg, high2, d)
-        return deriv
+        Divide [B_low, B_high] into [B_low, B_mid] and [B_mid, B_high].
+        Apply the resonance exclusion criteria of the selected interval solver
+        independently to each half. Retain both halves if both can contain a
+        resonance. Endpoint eigensystems and derivatives are reused unchanged.
 
-    def compute_error(self, eig_values_low: torch.Tensor, eig_values_mid: torch.Tensor,
-                      eig_values_high: torch.Tensor,
-                      eig_vectors_low: torch.Tensor,
-                      eig_vectors_high: torch.Tensor,
-                      B_low: torch.Tensor, B_high: torch.Tensor,
-                      G: torch.Tensor,
-                      row_indexes: torch.Tensor):
-        """Compute the error after division of the interval.
-
-        :param eig_values_low: energies in the ascending order at B_low magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param eig_values_mid: energies in the ascending order at B_mid magnetic field.
-        The shape is [..., K], where K is spin system dimension. B_mid = (B_low + B_high) / 2
-        :param eig_values_high: energies in the ascending order at B_high magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param eig_vectors_low: eigen vectors corresponding eig_values_low. The shape is [..., K, K],
-        where K is spin system dimension
-        :param eig_vectors_high: eigen vectors corresponding eig_values_high. The shape is [..., K, K],
-        where K is spin system dimension
-        :param B_low: The lower magnetic field The shape is [..., 1, 1]
-        :param B_high: The higher magnetic field The shape is [..., 1, 1]
-        :param row_indexes: Indexes where Gz must be sliced. The long-indexes tensor. The shape == reduced number of  indexes
-        :param G: The magnetic field dependant part of the Hamiltonian: F + G * B. The shape is [..., K, K]
-        :return: epsilon is epsilon mistake. The tensor with the shape [..., 1].
-        It is the doubled deviation of the energies at B_mid from the cubic Hermite interpolation
-        between B_low and B_high, maximal over the levels.
+        :param low: Lower endpoint knot of the current interval batch.
+        :param middle: Midpoint knot of the current interval batch.
+        :param high: Upper endpoint knot of the current interval batch.
+        :param rows: Hamiltonian row indexes of the current intervals, shape [M].
+        :param pending: Ordered indexes of unconverged intervals, or None if all are pending.
+        :param frequency: Scalar resonance frequency in energy units.
+        :param loop: Optional looping flags indexed by Hamiltonian row, shape [N].
+        :param derivatives: Optional maximum absolute energy derivatives, shape [N].
+        :param native: Optional native screening operator.
+        :param depth: Current subdivision depth.
+        :return: Nonempty child batches (lower knot, upper knot, row indexes, depth + 1).
         """
-        G_idx = G.index_select(0, row_indexes)
-        derivatives_low = self._compute_derivative(eig_vectors_low, eig_values_low, G_idx)
-        derivatives_high = self._compute_derivative(eig_vectors_high, eig_values_high, G_idx)
+        pending_rows = rows if pending is None else rows.index_select(0, pending)
+        flags = None if loop is None else loop.index_select(0, pending_rows)
+        bounds = None if derivatives is None else derivatives.index_select(0, pending_rows)
+        knots = (low, middle, high)
+        energies = [k.energies if pending is None else k.energies.index_select(0, pending) for k in knots]
+        children: list[_IntervalBatch] = []
+        for before, after, start, end in zip(knots, knots[1:], energies, energies[1:]):
+            span = after.field - before.field
+            if pending is not None:
+                span = span.index_select(0, pending)
+            active = self._active_rows(start, end, span, frequency, flags, bounds, native).nonzero(as_tuple=True)[0]
+            if active.numel():
+                selected = active if pending is None else pending.index_select(0, active)
+                children.append((before.select(selected), after.select(selected), rows[selected], depth + 1))
+        return children
 
-        delta_B = (B_high - B_low).squeeze(-1)
-        eig_values_estimation = 0.5 * (eig_values_high + eig_values_low) +\
-            delta_B / 8 * (derivatives_low - derivatives_high)
-        epsilon = 2 * (eig_values_estimation - eig_values_mid).abs()
-        epsilon = epsilon.max(dim=-1, keepdim=True)[0]
-        return epsilon, (derivatives_low, derivatives_high)
+    @staticmethod
+    def _merge_child_batches(children: list[_IntervalBatch], max_rows: int) -> list[_IntervalBatch]:
+        """Combine two child batches when their total size does not exceed the initial batch size.
 
-    @abstractmethod
-    def determine_split_masks(self,
-                              eig_values_low: torch.Tensor, eig_values_mid: torch.Tensor, eig_values_high: torch.Tensor,
-                              B_low: torch.Tensor, B_mid: torch.Tensor, B_high: torch.Tensor,
-                              row_indexes: torch.Tensor,
-                              resonance_frequency: torch.Tensor, baseline_sign: torch.Tensor,
-                              derivative_max: torch.Tensor):
-        pass
+        Concatenate the right and left child batches in that order, as in the
+        original subdivision procedure. Repeated
+        Hamiltonian row indexes are retained because both halves can contain
+        resonances for the same orientation. No eigensystems are recalculated.
 
-    def assemble_current_batches(self,
-                     eig_values_low, eig_values_mid, eig_values_high,
-                     eig_vectors_low, eig_vectors_mid, eig_vectors_high,
-                     B_low, B_mid, B_high, row_indexes,
-                     resonance_frequency,
-                     baseline_sign: tp.Optional[torch.Tensor], derivative_max: tp.Optional[torch.Tensor]
-                                 ):
-        new_intervals = []
-
-        mask_left, mask_right = self.determine_split_masks(eig_values_low, eig_values_mid, eig_values_high,
-                                                    B_low, B_mid, B_high,
-                                                    row_indexes, resonance_frequency, baseline_sign, derivative_max)
-
-        mask_and = torch.logical_and(mask_left, mask_right)
-        mask_xor = torch.logical_xor(mask_left, mask_right)
-        # Process and case. It means that both intervals have resonance
-        if mask_and.any():
-            indexes_and = mask_and.nonzero(as_tuple=True)[0]
-            raw_indexes_and = row_indexes.clone()[indexes_and]
-
-
-            new_intervals.append(
-                ((eig_values_low.index_select(0, indexes_and), eig_values_mid.index_select(0, indexes_and)),
-                 (eig_vectors_low.index_select(0, indexes_and), eig_vectors_mid.index_select(0, indexes_and)),
-                 (B_low.index_select(0, indexes_and), B_mid.index_select(0, indexes_and)),
-                 raw_indexes_and)
-            )
-            new_intervals.append(
-                ((eig_values_mid.index_select(0, indexes_and), eig_values_high.index_select(0, indexes_and)),
-                 (eig_vectors_mid.index_select(0, indexes_and), eig_vectors_high.index_select(0, indexes_and)),
-                 (B_mid.index_select(0, indexes_and), B_high.index_select(0, indexes_and)),
-                 raw_indexes_and)
-            )
-        # Process XOR case. It means that only one interval has resonance.
-        # Note, that it is impossible that none interval has resonance
-        if mask_xor.any():
-            idx_xor = mask_xor.nonzero(as_tuple=True)[0]
-            mask_left = mask_left.index_select(0, idx_xor)
-            new_intervals.append(
-                self._compute_xor_interval(
-                    idx_xor,
-                    mask_left,
-                    mask_right,
-                    eig_values_low, eig_values_mid, eig_values_high,
-                    eig_vectors_low, eig_vectors_mid, eig_vectors_high,
-                    B_low, B_mid, B_high,
-                    row_indexes,
-                )
-            )
-        return new_intervals
-
-    def _single_index_data(self, indexes: torch.Tensor, args):
-        if args[0].shape[0] == len(indexes):
-            return args
-        else:
-            return (arg.index_select(dim=0, index=indexes) for arg in args)
-
-    def _compute_xor_interval(self,
-            idx_xor: torch.Tensor,
-            mask_left: torch.Tensor,
-            mask_right: torch.Tensor,
-            eig_values_low, eig_values_mid, eig_values_high,
-            eig_vectors_low, eig_vectors_mid, eig_vectors_high,
-            B_low, B_mid, B_high,
-            row_indexes: torch.Tensor
-    ) -> tuple[
-        tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor],
-        torch.Tensor]:
+        :param children: Nonempty child batches produced at the same subdivision depth.
+        :param max_rows: Number of Hamiltonians in the initial batch.
+        :return: Merged child batch or the original child batches.
         """
-        :param idx_xor: the xor indexes of the left and right mask.
+        if len(children) != 2 or sum(child[2].numel() for child in children) > max_rows:
+            return children
+        left, right = children
+        before = _Knot(*(torch.cat(pair) for pair in zip(right[0], left[0])))
+        after = _Knot(*(torch.cat(pair) for pair in zip(right[1], left[1])))
+        return [(before, after, torch.cat((right[2], left[2])), left[3])]
 
-         It means that resonance happens in the one interval left or right. The shape is [...]
-        :param mask_left: the left mask with the values in batches where resonance happens. The shape is [reduced number of  indexes]
-        :param mask_right: the right mask with the values in batches where resonance happens. The shape is [...]
-        :param eig_values_low: energies in the ascending order at B_low magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param eig_values_mid: energies in the ascending order at B_mid magnetic field.
-        The shape is [..., K], where K is spin system dimension. B_mid = (B_low + B_high) / 2
-        :param eig_values_high: energies in the ascending order at B_high magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param eig_vectors_low: eigen vectors corresponding eig_values_low. The shape is [..., K, K],
-        where K is spin system dimension
-        :param eig_vectors_mid: eigen vectors corresponding eig_values_mid. The shape is [..., K, K],
-        where K is spin system dimension
-        :param eig_vectors_high: eigen vectors corresponding eig_values_high. The shape is [..., K, K],
-        where K is spin system dimension
-        :param B_low: The lower magnetic field The shape is [..., 1, 1]
-        :param B_mid: The middel magnetic field The shape is [..., 1, 1]
-        :param B_high: The high magnetic field The shape is [..., 1, 1]
-        :param row_indexes: Indexes where Gz must be sliced. The long-indexes tensor. The shape == reduced number of  indexes
-        :return: tuple of eig_values, eig_vectors, magnetic fields, and new indexes
+    def iter_intervals(self, F: torch.Tensor, Gz: torch.Tensor, B_low: torch.Tensor,
+                       B_high: torch.Tensor, frequency: torch.Tensor, loop: _OptionalTensor = None,
+                       derivatives: _OptionalTensor = None,
+                       diagnostics: tp.Optional[_SearchDiagnostics] = None
+                       ) -> tp.Iterator[tuple[_Knot, _Knot, torch.Tensor, torch.Tensor]]:
+        """Find terminal intervals by adaptive bisection and reuse the endpoint knots.
+
+        For each interval, calculate the midpoint energy estimate
+        E_est = (E_low + E_high)/2 + delta_B*(E_low'_right - E_high'_left)/8.
+        The error is epsilon = 2*max_u |E_est,u - E_mid,u| (Eqs. 9-12).
+        An interval is accepted when epsilon <= r_tol*frequency, the midpoint
+        cannot be represented separately, or the maximum subdivision depth is reached.
+        Acceptance at the depth limit does not certify the requested accuracy.
+
+        :param F: Field-independent part of the Hamiltonian, shape [N, K, K] (or broadcastable at the public interface).
+        :param Gz: Zeeman interaction coefficient along z, with the same shape as F and units consistent with the energies per field.
+        :param B_low: Lower magnetic field of each interval, shape [N] (broadcastable at the public interface).
+        :param B_high: Upper magnetic field of each interval, shape [N] (broadcastable at the public interface).
+        :param frequency: Scalar resonance frequency, in the same units as the energies.
+        :param loop: Optional Boolean flags indicating possible looping transitions, shape [N].
+        :param derivatives: Optional maximum absolute state energy derivative lambda, shape [N].
+        :param diagnostics: Optional search diagnostics updated at each knot and at the depth limit.
+            Warnings are issued by the calling solver after the search.
+        :return: Iterator yielding two knots, original local row indexes and terminal row indexes.
         """
-        if B_low.shape[0] == len(idx_xor):
-            pass
+        low, high = self._initial_knots(F, Gz, B_low, B_high, diagnostics)
+        native = _native_mask_operator("active_rows", low.energies)
+        active = self._active_rows(low.energies, high.energies, B_high - B_low, frequency,
+                                   loop, derivatives, native)
+        rows = (active & (B_high > B_low)).nonzero(as_tuple=True)[0]
+        if not rows.numel():
+            return
+        stack: list[_IntervalBatch] = [(low.select(rows), high.select(rows), rows, 0)]
+        del low, high
+        tolerance = self.r_tol * frequency
+        while stack:
+            low, high, rows, depth = stack.pop()
+            middle, converged = self._evaluate_midpoint(low, high, rows, F, Gz, tolerance, depth, diagnostics)
+            if depth >= self.max_iterations:
+                finished = torch.arange(rows.numel(), device=rows.device)
+            else:
+                finished = converged.nonzero(as_tuple=True)[0]
+            if finished.numel():
+                yield low, middle, rows, finished
+                yield middle, high, rows, finished
+            if finished.numel() == rows.numel():
+                continue
+            pending = (~converged).nonzero(as_tuple=True)[0] if finished.numel() else None
+            children = self._split_pending_intervals(low, middle, high, rows, pending,
+                                                     frequency, loop, derivatives, native, depth)
+            stack.extend(self._merge_child_batches(children, F.shape[0]))
 
-        else:
-            B_low = B_low.index_select(dim=0, index=idx_xor)
-            B_mid = B_mid.index_select(dim=0, index=idx_xor)
-            B_high = B_high.index_select(dim=0, index=idx_xor)
+    def forward(self, F: torch.Tensor, Gz: torch.Tensor, B_low: torch.Tensor, B_high: torch.Tensor,
+                resonance_frequency: torch.Tensor, baseline_sign: _OptionalTensor = None,
+                derivative_max: _OptionalTensor = None) -> list[tuple[_Knot, _Knot, torch.Tensor]]:
+        """Calculate terminal intervals containing at least one possible resonance.
 
-            eig_values_low = eig_values_low.index_select(dim=0, index=idx_xor)
-            eig_values_mid = eig_values_mid.index_select(dim=0, index=idx_xor)
-            eig_values_high = eig_values_high.index_select(dim=0, index=idx_xor)
-
-            eig_vectors_low = eig_vectors_low.index_select(dim=0, index=idx_xor)
-            eig_vectors_mid = eig_vectors_mid.index_select(dim=0, index=idx_xor)
-            eig_vectors_high = eig_vectors_high.index_select(dim=0, index=idx_xor)
-
-
-        torch.where(mask_left.unsqueeze(-1).unsqueeze(-1), B_low, B_mid, out=B_low)
-        torch.where(mask_left.unsqueeze(-1).unsqueeze(-1), B_mid, B_high, out=B_high)
-
-        torch.where(mask_left.unsqueeze(-1), eig_values_low, eig_values_mid, out=eig_values_low)
-        torch.where(mask_left.unsqueeze(-1), eig_values_mid, eig_values_high, out=eig_values_high)
-
-        torch.where(mask_left.unsqueeze(-1).unsqueeze(-1), eig_vectors_low, eig_vectors_mid, out=eig_vectors_low)
-        torch.where(mask_left.unsqueeze(-1).unsqueeze(-1), eig_vectors_mid, eig_vectors_high, out=eig_vectors_high)
-
-        row_indexes = row_indexes.clone().index_select(0, idx_xor)
-
-        return (
-            (eig_values_low, eig_values_high),
-            (eig_vectors_low, eig_vectors_high),
-            (B_low, B_high),
-            row_indexes
-        )
-
-    def _compute_xor_interval_dirivative(self,
-                              idx_xor: torch.Tensor,
-                              mask_left: torch.Tensor,
-                              mask_right: torch.Tensor,
-                              eig_values_low, eig_values_mid, eig_values_high,
-                              eig_vectors_low, eig_vectors_mid, eig_vectors_high,
-                              derivatives_low, derivatives_mid, derivatives_high,
-                              B_low, B_mid, B_high,
-                              row_indexes: torch.Tensor
-                              ) -> tuple[
-        tuple[torch.Tensor, torch.Tensor],
-        tuple[torch.Tensor, torch.Tensor],
-        tuple[torch.Tensor, torch.Tensor],
-        tuple[torch.Tensor, torch.Tensor], torch.Tensor
-    ]:
-        mask_left = mask_left.index_select(0, idx_xor)
-        (
-         (eig_values_low, eig_values_high),
-         (eig_vectors_low, eig_vectors_high),
-         (B_low, B_high), row_indexes
-        ) = self._compute_xor_interval(
-                    idx_xor,
-                    mask_left,
-                    mask_right,
-                    eig_values_low, eig_values_mid, eig_values_high,
-                    eig_vectors_low, eig_vectors_mid, eig_vectors_high,
-                    B_low, B_mid, B_high,
-                    row_indexes,
-                )
-        if derivatives_low.shape[0] == len(idx_xor):
-            pass
-        else:
-            derivatives_low = derivatives_low.index_select(dim=0, index=idx_xor)
-            derivatives_mid = derivatives_mid.index_select(dim=0, index=idx_xor)
-            derivatives_high = derivatives_high.index_select(dim=0, index=idx_xor)
-
-        torch.where(mask_left.unsqueeze(1), derivatives_low, derivatives_mid, out=derivatives_low)
-        torch.where(mask_left.unsqueeze(1), derivatives_mid, derivatives_high, out=derivatives_high)
-
-        return (
-            (eig_values_low, eig_values_high),
-            (eig_vectors_low, eig_vectors_high),
-            (derivatives_low, derivatives_high),
-            (B_low, B_high),
-            row_indexes
-        )
-
-    def _finilize_batch(self,
-                        eig_values_low: torch.Tensor, eig_values_mid: torch.Tensor, eig_values_high: torch.Tensor,
-                        eig_vectors_low: torch.Tensor, eig_vectors_mid: torch.Tensor, eig_vectors_high: torch.Tensor,
-                        derivatives_low: torch.Tensor, derivatives_mid: torch.Tensor, derivatives_high: torch.Tensor,
-                        B_low: torch.Tensor, B_mid: torch.Tensor, B_high: torch.Tensor, row_indexes: torch.Tensor,
-                        resonance_frequency: torch.Tensor, baseline_sign: tp.Optional[torch.Tensor],
-                        derivative_max: tp.Optional[torch.Tensor]):
-
-        mask_left, mask_right = self.determine_split_masks(eig_values_low, eig_values_mid, eig_values_high,
-                                                    B_low, B_mid, B_high,
-                                                    row_indexes, resonance_frequency, baseline_sign, derivative_max)
-
-        mask_and = torch.logical_and(mask_left, mask_right)
-        mask_xor = torch.logical_xor(mask_left, mask_right)
-        new_intervals = []
-        if mask_and.any():
-            indexes_and = mask_and.nonzero(as_tuple=True)[0]
-            raw_indexes_and = row_indexes.clone().index_select(0, indexes_and)
-            new_intervals.append(
-                ((eig_values_low.index_select(0, indexes_and), eig_values_mid.index_select(0, indexes_and)),
-                 (eig_vectors_low.index_select(0, indexes_and), eig_vectors_mid.index_select(0, indexes_and)),
-                 (derivatives_low.index_select(0, indexes_and), derivatives_mid.index_select(0, indexes_and)),
-                 (B_low.index_select(0, indexes_and), B_mid.index_select(0, indexes_and)),
-                 raw_indexes_and)
-            )
-            new_intervals.append(
-                ((eig_values_mid.index_select(0, indexes_and), eig_values_high.index_select(0, indexes_and)),
-                 (eig_vectors_mid.index_select(0, indexes_and), eig_vectors_high.index_select(0, indexes_and)),
-                 (derivatives_mid.index_select(0, indexes_and), derivatives_high.index_select(0, indexes_and)),
-                 (B_mid.index_select(0, indexes_and), B_high.index_select(0, indexes_and)),
-                 raw_indexes_and)
-            )
-        # Process XOR case. It means that only one interval has resonance.
-        # Note, that it is impossible that none interval has resonance
-        if mask_xor.any():
-            idx_xor = mask_xor.nonzero(as_tuple=True)[0]
-            new_intervals.append(
-                self._compute_xor_interval_dirivative(
-                    idx_xor,
-                    mask_left,
-                    mask_right,
-                    eig_values_low, eig_values_mid, eig_values_high,
-                    eig_vectors_low, eig_vectors_mid, eig_vectors_high,
-                    derivatives_low, derivatives_mid, derivatives_high,
-                    B_low, B_mid, B_high,
-                    row_indexes,
-                )
-            )
-        return new_intervals
-
-    def _iterate_batch(self, batch: tuple[
-                                 tuple[torch.Tensor, torch.Tensor],
-                                 tuple[torch.Tensor, torch.Tensor],
-                                 tuple[torch.Tensor, torch.Tensor],
-                                 torch.Tensor],
-                        F: torch.Tensor, Gz: torch.Tensor,
-                        resonance_frequency: torch.Tensor, a_tol: torch.Tensor,
-                        baseline_sign: tp.Optional[torch.Tensor],
-                        derivative_max: tp.Optional[torch.Tensor]):
+        :param F: Field-independent part of the Hamiltonian, shape [N, K, K] (or broadcastable at the public interface).
+        :param Gz: Zeeman interaction coefficient along z, with the same shape as F and units of frequency per field.
+        :param B_low: Lower magnetic field of each interval, shape [N] (broadcastable at the public interface).
+        :param B_high: Upper magnetic field of each interval, shape [N] (broadcastable at the public interface).
+        :param resonance_frequency: Positive scalar resonance frequency.
+        :param baseline_sign: Optional Boolean flags indicating possible looping transitions, shape [N].
+        :param derivative_max: Optional maximum absolute state energy derivative lambda, shape [N].
+        :return: List of (lower knot, upper knot, local row indexes).
         """
-        :param batch: tuple of next values: (eig_values_low, eig_values_high),.
-
-        (eig_vectors_low, eig_vectors_high), (B_low, B_high), indexes
-        :param F:
-        :param Gz:
-        :param resonance_frequency:
-        :param a_tol:
-        :param args:
-        :param kwargs:
-        :return: tuple of two lists: new batches for iteration and final batches for further processing
-        """
-        final_batches = []
-        (eig_values_low, eig_values_high), (eig_vectors_low, eig_vectors_high), (B_low, B_high), row_indexes = batch
-        B_mid = (B_low + B_high) / 2
-        eig_values_mid, eig_vectors_mid = self.eigen_finder(
-            F.index_select(0, row_indexes) + Gz.index_select(0, row_indexes) * B_mid
-        )
-
-        error, (derivatives_low, derivatives_high) =\
-            self.compute_error(eig_values_low, eig_values_mid, eig_values_high,
-                               eig_vectors_low, eig_vectors_high,
-                               B_low, B_high, Gz, row_indexes
-                               )
-        converged_mask = (error <= a_tol).any(dim=-1)
-
-        active_mask = ~converged_mask
-
-        converged_idx = converged_mask.nonzero(as_tuple=True)[0]
-        active_idx = active_mask.nonzero(as_tuple=True)[0]
-        if converged_mask.any():
-            row_indexes_conv = row_indexes.clone()[converged_idx]
-            # indexes_conv[indexes_conv == True] = converged_mask
-
-            eig_vectors_mid_converg = eig_vectors_mid.index_select(0, converged_idx)
-            derivatives_mid = self._compute_derivative(eig_vectors_mid_converg,
-                                                       eig_values_mid.index_select(0, converged_idx),
-                                                       Gz.index_select(0, row_indexes_conv))
-
-            final_batches.extend(
-                self._finilize_batch(
-                    eig_values_low.index_select(0, converged_idx), eig_values_mid.index_select(0, converged_idx),
-                    eig_values_high.index_select(0, converged_idx),
-                    eig_vectors_low.index_select(0, converged_idx), eig_vectors_mid_converg,
-                    eig_vectors_high.index_select(0, converged_idx),
-                    derivatives_low.index_select(0, converged_idx), derivatives_mid,
-                    derivatives_high.index_select(0, converged_idx),
-                    B_low.index_select(0, converged_idx), B_mid.index_select(0, converged_idx),
-                    B_high.index_select(0, converged_idx),
-                    row_indexes_conv, resonance_frequency, baseline_sign, derivative_max)
-            )
-            """Final_batches.append(( (eig_values_low[converged_mask],
-            eig_values_high[converged_mask]), (eig_vectors_low[converged_mask],
-            eig_vectors_high[converged_mask]),
-            (derivatives_low[converged_mask],
-            derivatives_high[converged_mask]), (B_low[converged_mask],
-            B_high[converged_mask]),
-
-            indexes_conv, ))
-            """
-        if not active_mask.any():
-            return [], final_batches
-
-        # Update active components.
-        B_low = B_low.index_select(0, active_idx)
-        B_high = B_high.index_select(0, active_idx)
-        B_mid = B_mid.index_select(0, active_idx)
-
-        eig_values_low = eig_values_low.index_select(0, active_idx)
-        eig_values_mid = eig_values_mid.index_select(0, active_idx)
-        eig_values_high = eig_values_high.index_select(0, active_idx)
-
-        eig_vectors_low = eig_vectors_low.index_select(0, active_idx)
-        eig_vectors_mid = eig_vectors_mid.index_select(0, active_idx)
-        eig_vectors_high = eig_vectors_high.index_select(0, active_idx)
-        # indexes = batch["indexes"]
-
-        new_batches = self.assemble_current_batches(
-            eig_values_low, eig_values_mid, eig_values_high,
-            eig_vectors_low, eig_vectors_mid, eig_vectors_high,
-            B_low, B_mid, B_high, row_indexes.index_select(0, active_idx), resonance_frequency,
-            baseline_sign, derivative_max)
-        return new_batches, final_batches
-
-    # Вероятно, нужно будет поменять на дикты. Но будут проблемы с jit-компиляцией
-    def forward(self, F: torch.Tensor, Gz: torch.Tensor,
-                                B_low: torch.Tensor, B_high: torch.Tensor,
-                                resonance_frequency: torch.Tensor,
-                baseline_sign: tp.Optional[torch.Tensor], derivative_max: tp.Optional[torch.Tensor]) ->\
-            list[tuple[tuple[torch.Tensor, torch.Tensor],
-                       tuple[torch.Tensor, torch.Tensor],
-                       tuple[torch.Tensor, torch.Tensor],
-                       tuple[torch.Tensor, torch.Tensor],
-                       torch.Tensor]
-            ]:
-        """Calculate the resonance intervals, where the resonance field is
-        possible.
-
-        :param F: Magnetic filed free stationary Hamiltonian matrix. The shape is [..., K, K],
-        where K is spin system dimension
-        :param Gz: Magnetic field dependant part of stationary Hamiltonian with the shape [..., K, K].
-        :param B_low: The start of the interval to find roots. The shape is [...]
-        :param B_high: The end of the interval to find roots. The shape is [...]
-        :param resonance_frequency: The resonance frequency. The shape is []
-        :return: list of tuples. Each tuple it is the parameters of the interval:
-             (eig_values_low, eig_values_high) - eigen values of Hamiltonian
-             at the low and high magnetic fields
-             (eig_vectors_low, eig_vectors_high) - eigen vectors of Hamiltonian
-             at the low and high magnetic fields
-             (energy_derivatives_low, energy_derivatives_high) - the derivatives of the energy at
-             low and high magnetic field
-             (energy_derivatives_low, energy_derivatives_high) - the derivatives of the energy
-             at low and high magnetic field
-             (energy_derivatives_low, energy_derivatives_high) - the derivatives of the energy
-             at low and high magnetic field
-             indexes, where mask is valid
-        """
-        a_tol = resonance_frequency * self.r_tol
-        B_low = B_low[..., None, None]
-        B_high = B_high[..., None, None]
-
-        Hamiltonians = torch.stack((F + Gz * B_low, F + Gz * B_high), dim=-3)
-        eig_values, eig_vectors = self.eigen_finder(Hamiltonians)
-        eig_values_low, eig_values_high = eig_values[..., 0, :], eig_values[..., 1, :]
-        eig_vectors_low, eig_vectors_high = eig_vectors[..., 0, :, :], eig_vectors[..., 1, :, :]
-
-        iterations = 0
-
-        active_mask = self.check_resonance(eig_values_low, eig_values_high,
-                                           B_low, B_high, resonance_frequency, baseline_sign, derivative_max
-                                           )
-        raw_indexes = active_mask.nonzero(as_tuple=True)[0]
-        if torch.all(~active_mask):
-            warnings.warn("There are no resonance in the interval")
-        final_batches = []
-        current_batches = [(
-            (eig_values_low[raw_indexes], eig_values_high[raw_indexes]),
-            (eig_vectors_low[raw_indexes], eig_vectors_high[raw_indexes]),
-            (B_low[raw_indexes], B_high[raw_indexes]),
-            raw_indexes
-        )]
-
-        max_iterations = int(self.max_iterations)
-        while current_batches:
-            tol = a_tol if iterations < max_iterations else torch.full_like(a_tol, float("inf"))
-            iteration_results = [
-                self._iterate_batch(batch, F, Gz, resonance_frequency, tol, baseline_sign, derivative_max)
-                for batch in current_batches]
-            current_batches = [current_batch for batches in iteration_results for current_batch in batches[0]]
-            final_batches.extend([current_batch for batches in iteration_results for current_batch in batches[1]])
-            iterations += 1
-
-        # locate_resonance_fields(final_batches, resonance_frequency)
-        return final_batches
+        result = []
+        diagnostics = _SearchDiagnostics()
+        native = _native_mask_operator("active_rows", F)
+        for low, high, rows, finished in self.iter_intervals(
+                F, Gz, B_low, B_high, resonance_frequency, baseline_sign, derivative_max, diagnostics):
+            before, after = low.select(finished), high.select(finished)
+            rows = rows.index_select(0, finished)
+            loop = None if baseline_sign is None else baseline_sign[rows]
+            bound = None if derivative_max is None else derivative_max[rows]
+            active = self._active_rows(before.energies, after.energies, after.field - before.field,
+                                       resonance_frequency, loop, bound, native).nonzero(as_tuple=True)[0]
+            if active.numel():
+                result.append((before.select(active), after.select(active), rows[active]))
+        _warn_search_diagnostics(diagnostics)
+        if B_low.numel() and not result:
+            warnings.warn("No intervals containing possible resonances were found.",
+                          UserWarning, stacklevel=2)
+        return result
 
 
 class GeneralResonanceIntervalSolver(BaseResonanceIntervalSolver):
-    """Find resonance interval for the general Hamiltonian case.
+    """Screen possible looping transitions with the derivative bound."""
 
-    The general case determines form the conditcion:
-        delta_1N. If it is greater nu_0, than looping resonance are possible. If not, the resonance interval
-        can be determined by change sign of resonance function at the ends of the interval.
-    It is used if for part of the data among the beach-mesh dimension, the conditions are True, and for part are False
-    """
+    def loop_dependant_mask(self, low: torch.Tensor, high: torch.Tensor, span: torch.Tensor,
+                            frequency: torch.Tensor, loop: _OptionalTensor, derivatives: _OptionalTensor,
+                            native: tp.Optional[_NativeScreen]) -> torch.Tensor:
+        """Check sign changes and the derivative bound for possible looping transitions.
 
-    def loop_dependant_mask(self, eig_values_low: torch.Tensor, eig_values_high: torch.Tensor,
-                        B_low: torch.Tensor, B_high: torch.Tensor,
-                        resonance_frequency: torch.Tensor, baseline_sign_mask: torch.Tensor, deriv_max: torch.Tensor,
-                        ):
-        """Check the mask depending on the presence of the looping resonance.
-
-        :param eig_values_low: energies in the ascending order at B_low magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param eig_values_high: energies in the ascending order at B_high magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param B_low: It is minima magnetic field of the interval. The shape is [..., 1, 1]
-        :param B_high: It is maxima magnetic field of the interval. The shape is [..., 1, 1]
-        :param deriv_max: The maximum value of the energy derivatives. The shape is [...]
-        :param baseline_sign_mask: The mask that shows the behaviour of the delta_1N at zero field.
-        It is needed to choose the test-criteria.  The shape is [...]
-        :param resonance_frequency: The resonance frequency.
-        :return: mask with the shape [...].  If it is true, the interval could be bisected further
+        :param low: Sorted energies at the lower magnetic field, shape [N, K].
+        :param high: Sorted energies at the upper magnetic field, shape [N, K].
+        :param span: Field interval width, shape [N].
+        :param frequency: Scalar resonance frequency, in the same units as the energies.
+        :param loop: Optional Boolean flags indicating possible looping transitions, shape [N].
+        :param derivatives: Optional maximum absolute state energy derivative lambda, shape [N].
+        :param native: Optional native screening operator; None selects PyTorch.
+        :return: Boolean mask with shape [N]; True indicates at least one candidate pair.
         """
-        res_low, res_high = self._compute_resonance_functions(
-            eig_values_low, eig_values_high, resonance_frequency)
-        mask = has_rapid_variation(res_low, res_high, deriv_max, B_low, B_high)
-        mask_sign_change = has_sign_change(res_low, res_high)
-        torch.where(baseline_sign_mask, mask, mask_sign_change, out=mask)
-
-        return mask
-
-    def determine_split_masks(self,
-                              eig_values_low: torch.Tensor, eig_values_mid: torch.Tensor, eig_values_high: torch.Tensor,
-                              B_low: torch.Tensor, B_mid: torch.Tensor, B_high: torch.Tensor,
-                              row_indexes: torch.Tensor, resonance_frequency: torch.Tensor,
-                              baseline_sign: torch.Tensor, derivative_max: torch.Tensor):
-        baseline_sign_idx = baseline_sign.index_select(0, row_indexes)
-        deriv_max_idx = derivative_max.index_select(0, row_indexes)
-
-        mask_left = self.check_resonance(eig_values_low, eig_values_mid, B_low, B_mid,
-                                        resonance_frequency, baseline_sign_idx, deriv_max_idx)
-        mask_right = self.check_resonance(eig_values_mid, eig_values_high, B_mid, B_high,
-                                         resonance_frequency, baseline_sign_idx, deriv_max_idx)
-
-        return mask_left, mask_right
+        if loop is None or derivatives is None:
+            raise ValueError("General solver requires looping flags and derivative bounds.")
+        return self._screen_rows(low, high, frequency, 2 * derivatives * span, loop, native)
 
 
 class ZeroFreeResonanceIntervalSolver(BaseResonanceIntervalSolver):
-    """Find the resonance intervals for the case when delta_1N < nu_o.
+    """Screen non-looping transitions only by endpoint sign changes."""
 
-    For this case the looping resonance is impossible.
-    The general case determines form the condition:
-        delta_1N. If it is greater nu_0, than looping resonance are possible. If not, the resonance interval
-        can be determined by change sign of resonance function at the ends of the interval.
-    """
+    def loop_dependant_mask(self, low: torch.Tensor, high: torch.Tensor, span: torch.Tensor,
+                            frequency: torch.Tensor, loop: _OptionalTensor, derivatives: _OptionalTensor,
+                            native: tp.Optional[_NativeScreen]) -> torch.Tensor:
+        """Check only endpoint sign changes for non-looping transitions.
 
-    def loop_dependant_mask(self, eig_values_low: torch.Tensor, eig_values_high: torch.Tensor,
-                        B_low: torch.Tensor, B_high: torch.Tensor,
-                        resonance_frequency: torch.Tensor, baseline_sign, derivative_max
-                        ):
-        """Check the mask depending on the presence of the looping resonance.
-
-        :param eig_values_low: energies in the ascending order at B_low magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param eig_values_high: energies in the ascending order at B_high magnetic field.
-        The shape is [..., K], where K is spin system dimension.
-        :param B_low: It is minima magnetic field of the interval. The shape is [..., 1, 1]
-        :param B_high: It is maxima magnetic field of the interval. The shape is [..., 1, 1]
-        :param resonance_frequency: The resonance frequency.
-        :return: mask with the shape [...].  If it is true, the interval could be bisected further
+        :param low: Sorted energies at the lower magnetic field, shape [N, K].
+        :param high: Sorted energies at the upper magnetic field, shape [N, K].
+        :param span: Field interval width, shape [N].
+        :param frequency: Scalar resonance frequency, in the same units as the energies.
+        :param loop: Optional Boolean flags indicating possible looping transitions, shape [N].
+        :param derivatives: Optional maximum absolute state energy derivative lambda, shape [N].
+        :param native: Optional native screening operator; None selects PyTorch.
+        :return: Boolean mask with shape [N]; True indicates at least one candidate pair.
         """
-        res_low, res_high = self._compute_resonance_functions(
-            eig_values_low, eig_values_high, resonance_frequency)
-        mask_sign_change = has_sign_change(res_low, res_high)
-        return mask_sign_change
-
-    def determine_split_masks(self,
-                              eig_values_low: torch.Tensor, eig_values_mid: torch.Tensor, eig_values_high: torch.Tensor,
-                              B_low: torch.Tensor, B_mid: torch.Tensor, B_high: torch.Tensor,
-                              row_indexes: torch.Tensor, resonance_frequency: torch.Tensor,
-                              baseline_sign: torch.Tensor, derivative_max: torch.Tensor):
-        mask_left = self.check_resonance(eig_values_low, eig_values_mid, B_low, B_mid,
-                                         resonance_frequency, baseline_sign, derivative_max)
-        mask_right = self.check_resonance(eig_values_mid, eig_values_high, B_mid, B_high,
-                                          resonance_frequency, baseline_sign, derivative_max)
-        return mask_left, mask_right
-
-
-# Может это нужно делать через разреженные матрицы.... Я не понимаю...
-# Я считаю все произведения U Gx V даже, если переходов нет. Если переходов нет, то вес ноль. Может,
-# Это стоит оптимизировать и сделать опреацию дешевле и считать только в valid_u и valid_b.
-# Но тогда стоятся лишние струкутуры
-# Может быть стоит разделять батчи дальше по u и v....
-# Дважды считаю коэффициенты полинома. Нужно будет переделать. Один раз для нахождения корней,
-# Один раз для получения энергий.
-# Возможно, стоит избавиться от двух масок.
+        return self._screen_rows(low, high, frequency, None, None, native)
 
 
 class BaseResonanceLocator(nn.Module):
-    def __init__(self, max_iterations=50, tolerance=1e-12, accuracy=1e-5, output_full_eigenvector=False,
-                 device: torch.device = torch.device("cpu"), dtype: torch.dtype = torch.float32):
+    """Find one bracketed Hermite root for a non-looping transition."""
+
+    def __init__(self, spin_dim: int, output_full_eigenvector: bool = False,
+                 device: torch.device = torch.device('cpu')) -> None:
+        """Initialize the locator and precompute the upper triangular state pairs.
+
+        :param spin_dim: Dimension K of the spin system.
+        :param output_full_eigenvector: If True, return the full eigenvector matrix at each resonance field.
+        :param device: Device of the solver buffers.
+        """
         super().__init__()
-        self.device = device
-        self.max_iterations_newton = torch.tensor(max_iterations, device=device)
-        self.tolerance_newton = torch.tensor(tolerance, device=device, dtype=dtype)
-        self.accuracy_newton = torch.tensor(accuracy, device=device, dtype=dtype)
         self.output_full_eigenvector = output_full_eigenvector
+        self.register_buffer("_pairs", torch.triu_indices(spin_dim, spin_dim, 1, device=device),
+                             persistent=False)
 
-    def _compute_cubic_polinomial_coeffs(self,
-                                         diff_eig_low: torch.Tensor,
-                                         diff_eig_high: torch.Tensor,
-                                         diff_deriv_low: torch.Tensor,
-                                         diff_deriv_high: torch.Tensor):
+    @staticmethod
+    def _coefficients(low: torch.Tensor, high: torch.Tensor, derivative_low: torch.Tensor,
+                      derivative_high: torch.Tensor) -> _Coefficients:
+        """Calculate the Hermite coefficients of P(t) = a*t**3 + b*t**2 + c*t + d.
 
+        Here t = (B - B_low)/delta_B. Endpoint derivatives must be multiplied by
+        delta_B before calling this method. The input values may be state energies
+        or resonance functions.
 
-        deriv_sum = diff_deriv_low + diff_deriv_high
-
-        coef_3 = 2 * (diff_eig_low - diff_eig_high) + deriv_sum
-        coef_2 = -3 * (diff_eig_low - diff_eig_high) - 2 * diff_deriv_low - diff_deriv_high
-        coef_1 = diff_deriv_low
-        coef_0 = diff_eig_low
-        return (coef_3, coef_2, coef_1, coef_0)
-
-    def _find_one_root_newton(
-            self, coef_3: torch.Tensor, coef_2: torch.Tensor, coef_1: torch.Tensor, coef_0: torch.Tensor):
+        :param low: Function values at t = 0.
+        :param high: Function values at t = 1.
+        :param derivative_low: Derivative at the lower endpoint multiplied by the field interval width.
+        :param derivative_high: Derivative at the upper endpoint multiplied by the field interval width.
+        :return: Coefficients (a, b, c, d), broadcastable with t.
         """
-        Finds the solution of the equation:
+        delta = high - low
+        return derivative_low + derivative_high - 2 * delta, 3 * delta - 2 * derivative_low - derivative_high, derivative_low, low
 
-        coef_3 * t^3 + coef_2 * t^2 + coef_1 * t + coef_0 = 0.
+    @staticmethod
+    def _evaluate(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, d: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        """Evaluate a cubic polynomial by Horner's method.
 
-        It works when there is only one singe root
-        :param coef_3: coefficient at t^3
-        :param coef_2: coefficient at t^2
-        :param coef_1: coefficient at t^1
-        :param coef_0: coefficient at t^0
-        :return: The root od the polynomial
+        :param a: Cubic coefficient.
+        :param b: Quadratic coefficient.
+        :param c: Linear coefficient.
+        :param d: Constant coefficient.
+        :param t: Normalized field coordinate, shape [N] or broadcastable with the coefficients.
+        :return: Calculated polynomial values.
         """
-        t = - coef_0 / (coef_1 + coef_2 + coef_3)
+        return ((a * t + b) * t + c) * t + d
 
-        for _ in range(self.max_iterations_newton):
-            poly_val = coef_3 * t ** 3 + coef_2 * t ** 2 + coef_1 * t + coef_0
-            poly_deriv = 3 * coef_3 * t ** 2 + 2 * coef_2 * t + coef_1
-            delta = poly_val / (poly_deriv + self.tolerance_newton)
-            t -= delta
-            if (delta.abs() < self.accuracy_newton).all():
+    def _find_one_root_newton(self, coefficients: _Coefficients, low: torch.Tensor, high: torch.Tensor,
+                              at_low: torch.Tensor, at_high: torch.Tensor, tolerance: torch.Tensor) -> torch.Tensor:
+        """Find one root of P(t) in each bracket by safeguarded Newton-Raphson.
+
+        The initial point is obtained by linear interpolation of the endpoint values.
+        At each iteration, t_new = t - P(t)/P'(t). If t_new is outside the updated
+        bracket or is not finite, use its midpoint. Stop at an accepted endpoint,
+        a residual within tolerance, a bracket that cannot be refined, or 32 iterations.
+
+        :param coefficients: Tuple (a, b, c, d) of cubic polynomial coefficients, each shape [N].
+        :param low: Lower normalized bracket boundaries, shape [N].
+        :param high: Upper normalized bracket boundaries, shape [N].
+        :param at_low: Polynomial values at the lower bracket boundaries.
+        :param at_high: Polynomial values at the upper bracket boundaries.
+        :param tolerance: Residual tolerance per polynomial.
+        :return: Calculated normalized root coordinates.
+        """
+        a, b, c, d = coefficients
+        root = low + (high - low) * (at_low / (at_low - at_high)).nan_to_num(0.5).clamp(0, 1)
+        left_root = at_low.abs() <= tolerance
+        right_root = at_high.abs() <= tolerance
+        root = torch.where(left_root, low, root)
+        root = torch.where(right_root, high, root)
+        endpoint_root = left_root | right_root
+        for _ in range(32):
+            value = self._evaluate(a, b, c, d, root)
+            midpoint = low + (high - low) / 2
+            converged = (endpoint_root | (value.abs() <= tolerance)
+                         | (midpoint <= low) | (midpoint >= high))
+            if bool(converged.all()):
                 break
-        return t
+            same_side = (value < 0) == (at_low < 0)
+            low = torch.where(same_side & ~converged, root, low)
+            high = torch.where(~same_side & ~converged, root, high)
+            polynomial_derivative = (3 * a * root + 2 * b) * root + c
+            proposal = root - value / polynomial_derivative
+            inner = (proposal > low) & (proposal < high)
+            root = torch.where(converged, root, torch.where(inner, proposal, low + (high - low) / 2))
+        return root
 
-    def _find_resonance_roots(self, diff_eig_low: torch.Tensor,
-                                    diff_eig_high: torch.Tensor,
-                                    diff_deriv_low: torch.Tensor,
-                                    diff_deriv_high: torch.Tensor,
-                                    resonance_frequency: torch.Tensor):
-        """Finds the magnetic field value (B_mid) where a resonance occurs by
-        solving a cubic equation.
+    def _find_resonance_roots(self, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, d: torch.Tensor,
+                              exact_high: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Find one Hermite root per candidate transition in the interval 0 <= t <= 1.
 
-        using the Newton–Raphson method. It suggested that the resonance point is just one
+        This branch is used when looping transitions cannot occur. Only endpoint
+        sign changes or endpoint roots are required; stationary points are not computed.
 
-        The cubic polynomial is defined by:
-            p3 * t^3 + p2 * t^2 + p1 * t + p0 = 0
-        with coefficients constructed from the input parameters:
-            p3 = 2 * diff_eig_low - 2 * diff_eig_high + diff_deriv_low + diff_deriv_high
-            p2 = -3 * diff_eig_low + 3 * diff_eig_high - 2 * diff_deriv_low - diff_deriv_high
-            p1 = diff_deriv_low
-            p0 = diff_eig_low - target_resonance
-        :param diff_eig_low: Difference of eigenvalues at B_min for the pair, shape compatible with u and v.
-        :param diff_eig_high: Difference of eigenvalues at B_max for the pair.
-        :param diff_deriv_low: Difference of derivatives at B_min for the pair.
-        :param diff_deriv_high: Difference of derivatives at B_max for the pair.
-        :param resonance_frequency: The resonance frequency (or energy) to be reached.
-        :return: Estimated magnetic field values where resonance occurs, shape matching input pair dimensions.
+        :param a: Cubic coefficient.
+        :param b: Quadratic coefficient.
+        :param c: Linear coefficient.
+        :param d: Constant coefficient.
+        :param exact_high: Resonance function at t = 1, evaluated from the upper endpoint energies.
+        :return: Candidate polynomial indexes and corresponding normalized roots, both shape [num_roots].
         """
+        tolerance = self._root_tolerance(a, b, c, d)
+        left_zero = d.abs() <= tolerance
+        right_zero = exact_high.abs() <= tolerance
+        valid = ((left_zero ^ right_zero)
+                 | (((d < 0) != (exact_high < 0)) & ~(left_zero & right_zero)))
+        ids = valid.nonzero(as_tuple=True)[0]
+        if ids.numel() != d.numel():
+            a, b, c, d, exact_high, tolerance = (
+                x.index_select(0, ids) for x in (a, b, c, d, exact_high, tolerance))
+        roots = self._find_one_root_newton(
+            (a, b, c, d), torch.zeros_like(d), torch.ones_like(d),
+            d, exact_high, tolerance)
+        return ids, roots
 
-        (coef_3, coef_2, coef_1, coef_0) = self._compute_cubic_polinomial_coeffs(
-            diff_eig_low, diff_eig_high, diff_deriv_low, diff_deriv_high)
-        coef_0 -= resonance_frequency
+    @staticmethod
+    def _root_tolerance(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
+        """Calculate a residual tolerance from the polynomial coefficient scale and dtype.
 
-        return self._find_one_root_newton(coef_3, coef_2, coef_1, coef_0)
-
-    def get_resonance_mask(self, diff_eig_low: torch.Tensor, diff_eig_high: torch.Tensor,
-                           B_low: torch.Tensor, B_high: torch.Tensor,
-                           resonance_frequency: torch.Tensor, indexes: torch.Tensor,
-                           baseline_sign: tp.Optional[torch.Tensor], derivative_max: tp.Optional[torch.Tensor]):
-        sign_change_mask = ((diff_eig_low - resonance_frequency) * (diff_eig_high - resonance_frequency) <= 0)
-        return sign_change_mask
-
-    def _compute_linear_interpolation_weights(self, step_B):
+        :param a: Cubic coefficient.
+        :param b: Quadratic coefficient.
+        :param c: Linear coefficient.
+        :param d: Constant coefficient.
+        :return: Calculated residual tolerance per polynomial.
         """
-        :param step_B:
+        return 4 * torch.finfo(a.dtype).eps * (a.abs() + b.abs() + c.abs() + d.abs()).clamp_min(1)
 
-        :return:
+    def get_resonance_mask(self, low: torch.Tensor, high: torch.Tensor, frequency: torch.Tensor,
+                           baseline_sign: _OptionalTensor, derivative_max: _OptionalTensor,
+                           span: torch.Tensor, native: tp.Optional[_NativeScreen]) -> torch.Tensor:
+        """Select non-looping transitions by endpoint sign changes.
+
+        :param low: Sorted energies at the lower magnetic field, shape [N, K].
+        :param high: Sorted energies at the upper magnetic field, shape [N, K].
+        :param frequency: Scalar resonance frequency, in the same units as the energies.
+        :param baseline_sign: Optional Boolean flags indicating possible looping transitions, shape [N].
+        :param derivative_max: Optional maximum absolute state energy derivative lambda, shape [N].
+        :param span: Field interval width, shape [N].
+        :param native: Optional native screening operator; None selects PyTorch.
+        :return: Boolean candidate mask with shape [N, num_pairs].
         """
-        weights_low = (1 - step_B).unsqueeze(-1)
-        weights_high = step_B.unsqueeze(-1)
-        return weights_low, weights_high
+        return self._screen_transitions(low, high, frequency, None, None, native)
 
-    def _compute_resonance_fields(self, diff_eig_low: torch.Tensor,
-                                  diff_eig_high: torch.Tensor,
-                                  diff_deriv_low: torch.Tensor,
-                                  diff_deriv_high: torch.Tensor,
-                                  mask_trans: torch.Tensor,
-                                  resonance_frequency: torch.Tensor) ->\
-            list[tuple[torch.Tensor, torch.Tensor]]:
-        step_B = torch.full_like(mask_trans, float('nan'), dtype=resonance_frequency.dtype)
+    def _screen_transitions(self, low: torch.Tensor, high: torch.Tensor, frequency: torch.Tensor,
+                            bound: _OptionalTensor, loop: _OptionalTensor,
+                            native: tp.Optional[_NativeScreen]) -> torch.Tensor:
+        """Apply the common transition screening equations using PyTorch or the native operator.
 
-        step_B[mask_trans] = self._find_resonance_roots(diff_eig_low, diff_eig_high,
-                                                  diff_deriv_low, diff_deriv_high,
-                                                  resonance_frequency)
-        return [(step_B, mask_trans)]
-
-    def _compute_resonance_energies(self,
-                                    step_B: torch.Tensor,
-                                    diff_eig_low: torch.Tensor,
-                                    diff_eig_high: torch.Tensor,
-                                    diff_deriv_low: torch.Tensor,
-                                    diff_deriv_high: torch.Tensor
-                                    ):
-        step_B = step_B.unsqueeze(-1)
-        (coef_3, coef_2, coef_1, coef_0) = self._compute_cubic_polinomial_coeffs(
-            diff_eig_low, diff_eig_high, diff_deriv_low, diff_deriv_high)
-        energy = coef_3 * step_B ** 3 + coef_2 * step_B ** 2 + coef_1 * step_B + coef_0
-        return energy
-
-    def _interpolate_vectors(self, vec_low: torch.Tensor, vec_high: torch.Tensor,
-                             weights_low: torch.Tensor, weights_high: torch.Tensor, eps=1e-12
-                             ):
+        :param low: Sorted energies at the lower magnetic field, shape [N, K].
+        :param high: Sorted energies at the upper magnetic field, shape [N, K].
+        :param frequency: Scalar resonance frequency, in the same units as the energies.
+        :param bound: Optional transition energy variation bound 2*lambda*delta_B, shape [N].
+        :param loop: Optional Boolean flags indicating possible looping transitions, shape [N].
+        :param native: Optional native screening operator; None selects PyTorch.
+        :return: Boolean candidate mask with shape [N, num_pairs].
         """
-	  Interpolate two vectros from the two borders of the interval to the some point in the interval
+        if native is not None:
+            native_bound = None if bound is None else bound.to(low.dtype)
+            return native(low, high, self._pairs, frequency.to(low.dtype), native_bound, loop)
+        lower, upper = self._pairs
+        a = _transition_detuning(low, lower, upper, frequency)
+        b = _transition_detuning(high, lower, upper, frequency)
+        return _candidate_mask(a, b, frequency, bound, loop)
 
-        - Avoids computing a division for entries where the inner product is (near) zero by using a boolean mask
-          and doing the division only for true entries (reduces work and avoids creating large temporaries).
-        - Uses vec.abs().square().sum(...).sqrt() for norm which is usually cheaper than conj()*sum or linalg.norm.
+    @staticmethod
+    def _align_vectors(low: torch.Tensor, high: torch.Tensor, t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Interpolate two normalized eigenvectors after aligning their relative phase.
+
+        With z = <v_low|v_high>, rotate v_high by conj(z)/|z| when |z| exceeds the numerical tolerance.
+        Normalize the linear interpolation (1-t)*v_low + t*v_high_aligned.
+
+        :param low: Eigenvectors at the lower magnetic field, shape [N, K] or [N, K, K] with states in rows.
+        :param high: Eigenvectors at the upper magnetic field, with the same shape as low.
+        :param t: Normalized field coordinate, shape [N] for individual vectors or [N, 1] for full matrices.
+        :return: Normalized interpolated vectors and absolute endpoint overlaps.
         """
-        inner = torch.sum(vec_low.conj() * vec_high, dim=-1, keepdim=True)
-        abs_inner = inner.abs()
+        overlap = (low.conj() * high).sum(dim=-1, keepdim=True)
+        magnitude = overlap.abs()
+        tiny = 8 * torch.finfo(magnitude.dtype).eps
+        phase = torch.where(magnitude > tiny, overlap / magnitude.clamp_min(tiny), 1.0)
+        vectors = low * (1 - t[:, None]) + high * phase.conj() * t[:, None]
+        return vectors / torch.linalg.vector_norm(vectors, dim=-1, keepdim=True).clamp_min(tiny), magnitude.squeeze(-1)
 
-        phase = torch.ones_like(inner)
-        mask = abs_inner > eps
-        if mask.any():
-            phase[mask] = inner[mask] / abs_inner[mask]
+    def _find_candidate_transitions(
+            self, low: _Knot, high: _Knot, rows: torch.Tensor,
+            finished: torch.Tensor, span: torch.Tensor, baseline: _OptionalTensor,
+            derivatives: _OptionalTensor, unit: torch.Tensor,
+            native: tp.Optional[_NativeScreen]
+    ) -> tp.Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor,
+                           torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Select candidate transitions in the terminal intervals.
 
-        vec_high_aligned = vec_high * phase.conj()
-        vec = vec_low * weights_low + vec_high_aligned * weights_high
-        return vec / vec.abs().square().sum(dim=-1, keepdim=True).sqrt().clamp_min(eps)
+        For each state pair (u, v), calculate the resonance function
+        R_uv(B) = E_v(B) - E_u(B) - unit.
+        The non-looping locator retains pairs with an endpoint sign change,
+        including zero endpoint values. The general locator also applies the
+        rapid variation criterion |R_uv(B_low) + R_uv(B_high)| <= 2*lambda*delta_B
+        to looping rows, with the numerical margin defined by the screening
+        method. In the general branch, the total energy splitting criterion
+        is also applied. Intervals with delta_B <= 0 are excluded.
 
-    def _split_mask(self, mask_res: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        :param low: Lower endpoint knot of the current interval batch.
+        :param high: Upper endpoint knot of the current interval batch.
+        :param rows: Local Hamiltonian row indexes, shape [N].
+        :param finished: Ordered indexes of terminal intervals, shape [M].
+        :param span: Interval widths delta_B = B_high - B_low, shape [N].
+        :param baseline: Optional looping flags indexed by local Hamiltonian row.
+        :param derivatives: Optional normalized maximum absolute energy derivatives
+            lambda indexed by local Hamiltonian row.
+        :param unit: Scalar normalized resonance frequency (equal to 1).
+        :param native: Optional native transition screening operator.
+        :return: Tuple (row, pair, u, v, f0, f1), each shape [C], where row
+            indexes the current interval batch, pair indexes self._pairs, u and v
+            are state indexes, and f0 and f1 are endpoint resonance function
+            values. None if no candidates exist.
         """
-        :param mask_res: Boolean tensor of shape [batch_size, num_transitions],.
+        lower, upper = self._pairs
+        e_low, e_high = low.energies, high.energies
+        all_finished = finished.numel() == rows.numel()
+        if not all_finished:
+            e_low, e_high = (e.index_select(0, finished) for e in (e_low, e_high))
+        solved = rows if all_finished else rows.index_select(0, finished)
+        flags = None if baseline is None else baseline.index_select(0, solved)
+        bounds = None if derivatives is None else derivatives.index_select(0, solved)
+        widths = span if all_finished else span.index_select(0, finished)
+        valid = self.get_resonance_mask(e_low, e_high, unit, flags, bounds, widths, native)
+        if baseline is None:
+            valid &= (widths > 0)[:, None]
+        else:
+            possible = BaseResonanceIntervalSolver._has_monotonically_rule(e_low, e_high, unit)
+            valid &= (possible & (widths > 0))[:, None]
+        row, pair = valid.nonzero(as_tuple=True)
+        if not row.numel():
+            return None
+        u, v = lower[pair], upper[pair]
+        f0, f1 = (e[row, v] - e[row, u] - unit for e in (e_low, e_high))
+        row = row if all_finished else finished.index_select(0, row)
+        return row, pair, u, v, f0, f1
 
-                where each element indicates whether a specific transition occurred in that batch item.
+    def _find_interval_roots(
+            self, low: _Knot, high: _Knot, span: torch.Tensor,
+            row: torch.Tensor, pair: torch.Tensor, u: torch.Tensor, v: torch.Tensor,
+            f0: torch.Tensor, f1: torch.Tensor
+    ) -> tp.Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Locate the roots of the Hermite resonance polynomials.
 
-        :return: tuple[torch.Tensor, torch.Tensor]:
-                - mask_triu (torch.Tensor): Boolean vector of length num_transitions.
-                  mask_triu[j] is True if transition j occurred in any batch element.
-                - mask_trans (torch.Tensor): Subset of mask_res selecting only the columns
-                  where mask_triu is True (i.e., transitions that occur at least once in the batch).
+        Define t = (B - B_low)/delta_B and approximate the resonance function
+        by P(t) = a*t**3 + b*t**2 + c*t + d, with
+        d0 = delta_B*(E_v'(B_low+) - E_u'(B_low+)),
+        d1 = delta_B*(E_v'(B_high-) - E_u'(B_high-)),
+        a = d0 + d1 - 2*(f1 - f0), b = 3*(f1 - f0) - 2*d0 - d1,
+        c = d0, and d = f0.
+        The locator-specific root solver finds roots in 0 <= t <= 1.
+        The general locator can return several roots for a single candidate.
+
+        :param low: Lower endpoint knot of the current interval batch.
+        :param high: Upper endpoint knot of the current interval batch.
+        :param span: Field interval widths, shape [N].
+        :param row: Candidate interval indexes in the current batch, shape [C].
+        :param pair: Candidate state pair indexes, shape [C].
+        :param u: Lower state indexes, shape [C].
+        :param v: Upper state indexes, shape [C].
+        :param f0: Resonance function at the lower endpoints, shape [C].
+        :param f1: Resonance function at the upper endpoints, shape [C].
+        :return: Tuple (row, pair, t), each shape [R], indexed by root rather
+            than candidate. Row and pair indexes can be repeated. None if no
+            roots are found.
         """
-        mask_triu = mask_res.any(dim=-2)
-        mask_trans = mask_res[..., mask_triu]
-        return mask_triu, mask_trans
+        d0 = span[row] * (low.derivatives_right[row, v] - low.derivatives_right[row, u])
+        d1 = span[row] * (high.derivatives_left[row, v] - high.derivatives_left[row, u])
+        ids, t = self._find_resonance_roots(*self._coefficients(f0, f1, d0, d1), f1)
+        if not ids.numel():
+            return None
+        return row[ids], pair[ids], t
 
-    def _prepare_inputs(self, batch: tuple[
-                                     tuple[torch.Tensor, torch.Tensor],
-                                     tuple[torch.Tensor, torch.Tensor],
-                                     tuple[torch.Tensor, torch.Tensor],
-                                     tuple[torch.Tensor, torch.Tensor],
-                                     torch.Tensor]
-                        ):
-        (eig_low, eig_high), (vec_low, vec_high), (deriv_low, deriv_high), (B_low, B_high), indexes = batch
+    def _interpolate_energies(
+            self, low: _Knot, high: _Knot, row: torch.Tensor,
+            width: torch.Tensor, t: torch.Tensor
+    ) -> torch.Tensor:
+        """Interpolate all energy levels at the estimated resonance fields.
 
-        delta_B = B_high - B_low
-        K = eig_low.shape[-1]
-        lvl_down, lvl_up = torch.triu_indices(K, K, offset=1, device=B_low.device)
+        For each state s, let e0 = E_s(B_low), e1 = E_s(B_high),
+        d0 = delta_B*E_s'(B_low+), and d1 = delta_B*E_s'(B_high-).
+        The cubic Hermite interpolation is
+        E_s(t) = (2*t**3 - 3*t**2 + 1)*e0 + (t**3 - 2*t**2 + t)*d0
+               + (-2*t**3 + 3*t**2)*e1 + (t**3 - t**2)*d1.
+        The polynomial is evaluated by Horner's method.
 
-        deriv_low = deriv_low.unsqueeze(-2)
-        deriv_high = deriv_high.unsqueeze(-2)
-        eig_low = eig_low.unsqueeze(-2)
-        eig_high = eig_high.unsqueeze(-2)
-
-        return eig_low, eig_high, vec_low, vec_high, deriv_low, deriv_high,\
-            B_low, B_high, indexes, delta_B, lvl_down, lvl_up
-
-    def _compute_raw_differences(
-        self, eig_low: torch.Tensor, eig_high: torch.Tensor, deriv_low: torch.Tensor,
-            deriv_high: torch.Tensor, lvl_down: torch.Tensor, lvl_up: torch.Tensor):
-        diff_low = (eig_low[..., lvl_up] - eig_low[..., lvl_down]).squeeze(-2)
-        diff_high = (eig_high[..., lvl_up] - eig_high[..., lvl_down]).squeeze(-2)
-        raw_d_low = (deriv_low[..., lvl_up] - deriv_low[..., lvl_down])
-        raw_d_high = (deriv_high[..., lvl_up] - deriv_high[..., lvl_down])
-        return diff_low, diff_high, raw_d_low, raw_d_high
-
-    def _compute_eigenvector_full_system(
-            self,
-            eig_vectors_low: torch.Tensor, eig_vectors_high: torch.Tensor,
-            lvl_down: torch.Tensor, lvl_up: torch.Tensor,
-            weights_low: torch.Tensor, weights_high: torch.Tensor) -> torch.Tensor:
+        :param low: Lower endpoint knot of the current interval batch.
+        :param high: Upper endpoint knot of the current interval batch.
+        :param row: Interval index of each resonance, shape [R].
+        :param width: Field interval width of each resonance, shape [R].
+        :param t: Normalized resonance field coordinates, shape [R].
+        :return: Interpolated state energies, shape [R, K].
         """
-        :param eig_vectors_low: eigen vectors in the low spin state. The shape is [..., N_tr, N]
+        e0, e1 = low.energies[row], high.energies[row]
+        d0 = low.derivatives_right[row] * width[:, None]
+        d1 = high.derivatives_left[row] * width[:, None]
+        return self._evaluate(*self._coefficients(e0, e1, d0, d1), t[:, None])
 
-        :param eig_vectors_high: eigen vectors in the high spin state. The shape is [..., N_tr, N]
-        :param lvl_down: indexes of low energy level
-        :param lvl_up: indexes of up energy level
-        :param step_B: The step form the interval [0, 1]
-        :return: eigen vectors of all states for all transitions.
-        The shape is [..., num_transitions, K, K], where K is spin system dimension.
-        The last dimension is stated. This is common agreement as in torch or numpy
+    def _interpolate_full_basis(
+            self, low: _Knot, high: _Knot, row: torch.Tensor, t: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Interpolate every column of the eigenvector matrix.
+
+        For state s, z_s = <v_s(B_low)|v_s(B_high)> is the endpoint overlap.
+        For nonzero overlap above the numerical tolerance, align the upper
+        eigenvector by multiplying it by conj(z_s)/|z_s|. The interpolated
+        vector is the normalized linear combination of the aligned endpoints,
+        with weights 1-t and t. See _align_vectors for the zero-overlap case.
+        A resonance is flagged if any |z_s| < 0.95 or any state degeneracy
+        flag changes. Individual normalization does not enforce mutual
+        orthogonality of the interpolated columns.
+
+        :param low: Lower endpoint knot of the current interval batch.
+        :param high: Upper endpoint knot of the current interval batch.
+        :param row: Interval index of each resonance, shape [R].
+        :param t: Normalized resonance field coordinates, shape [R].
+        :return: Interpolated eigenvector matrices, shape [R, K, K], with
+            eigenvectors in columns, and unstable resonance indexes, shape [U].
         """
-        low = eig_vectors_low.unsqueeze(-3).transpose(-1, -2)
-        high = eig_vectors_high.unsqueeze(-3).transpose(-1, -2)
+        aligned, overlap = self._align_vectors(
+            low.vectors[row].transpose(-1, -2),
+            high.vectors[row].transpose(-1, -2), t[:, None])
+        basis = aligned.transpose(-1, -2)
+        changed = (low.degenerate[row] != high.degenerate[row]).any(dim=-1)
+        unstable = ((overlap < 0.95).any(dim=-1) | changed).nonzero(as_tuple=True)[0]
+        return basis, unstable
 
-        weights_low = weights_low.unsqueeze(-1)
-        weights_high = weights_high.unsqueeze(-1)
+    def _interpolate_transition_vectors(
+            self, low: _Knot, high: _Knot, row: torch.Tensor,
+            u: torch.Tensor, v: torch.Tensor, t: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Interpolate only the lower and upper transition eigenvectors.
 
-        eigen_vectors_system = self._interpolate_vectors(low, high, weights_low, weights_high).transpose(-1, -2)
-        return eigen_vectors_system
+        Apply the phase alignment and normalized linear interpolation of
+        _align_vectors separately to states u and v. Let z_u and z_v denote
+        their respective endpoint overlaps. Flag a resonance if
+        min(|z_u|, |z_v|) < 0.95 or either state's degeneracy flag changes.
 
-    def _compute_eigenvectors_transitions(
-            self,
-            eig_vectors_low: torch.Tensor, eig_vectors_high: torch.Tensor,
-            lvl_down: torch.Tensor, lvl_up: torch.Tensor,
-            weights_low: torch.Tensor, weights_high: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        :param low: Lower endpoint knot of the current interval batch.
+        :param high: Upper endpoint knot of the current interval batch.
+        :param row: Interval index of each resonance, shape [R].
+        :param u: Lower state indexes, shape [R].
+        :param v: Upper state indexes, shape [R].
+        :param t: Normalized resonance field coordinates, shape [R].
+        :return: Interpolated lower and upper eigenvectors, each shape [R, K],
+            and unstable resonance indexes, shape [U].
         """
-        :param eig_vectors_low:
+        left, overlap_u = self._align_vectors(low.vectors[row, :, u], high.vectors[row, :, u], t)
+        right, overlap_v = self._align_vectors(low.vectors[row, :, v], high.vectors[row, :, v], t)
+        changed = ((low.degenerate[row, u] != high.degenerate[row, u])
+                   | (low.degenerate[row, v] != high.degenerate[row, v]))
+        unstable = ((torch.minimum(overlap_u, overlap_v) < 0.95) | changed).nonzero(as_tuple=True)[0]
+        return left, right, unstable
 
-        :param eig_vectors_high:
-        :param lvl_down:
-        :param lvl_up:
-        :param step_B:
-        :return: Eigen vectors only states that includes in transitions.
-        The shape is [..., num_transitions, K, ], where K is spin system dimension
-        The first tensor is low states,
-        the second vector is high states
+    @staticmethod
+    def _replace_unstable_eigensystems(
+            F: torch.Tensor, Gz: torch.Tensor, actual_rows: torch.Tensor,
+            resonance: torch.Tensor, u: torch.Tensor, v: torch.Tensor,
+            unstable: torch.Tensor, diagonalize: _Diagonalize,
+            energies: torch.Tensor, left: _OptionalTensor, right: _OptionalTensor,
+            basis: _OptionalTensor
+    ) -> None:
+        """Replace unreliable interpolated energies and eigenvectors in place.
+
+        For each unstable resonance at B_res, solve
+        H(B_res)*V = V*diag(E), where H(B_res) = F + B_res*Gz.
+        Replace the interpolated energies and either the full eigenvector
+        matrix or the two transition eigenvectors. The estimated resonance
+        field is not refined: diagonalization alone does not solve
+        E_v(B_res) - E_u(B_res) = unit exactly.
+
+        :param F: Field-independent Hamiltonian, shape [N, K, K].
+        :param Gz: Zeeman coefficient, shape [N, K, K].
+        :param actual_rows: Local Hamiltonian row indexes, shape [R].
+        :param resonance: Estimated resonance fields, shape [R].
+        :param u: Lower state indexes, shape [R].
+        :param v: Upper state indexes, shape [R].
+        :param unstable: Indexes of resonances requiring diagonalization, shape [U].
+        :param diagonalize: Callable returning eigenvalues and column eigenvectors.
+        :param energies: Interpolated energies to update in place, shape [R, K].
+        :param left: Lower transition eigenvectors, shape [R, K], or None.
+        :param right: Upper transition eigenvectors, shape [R, K], or None.
+        :param basis: Full eigenvector matrices, shape [R, K, K], or None.
+        :return: None. Only rows indexed by unstable are modified.
         """
-        # Be carefully with the order (:, lvl_down) vs (lvl_down, :)
-        low_down = eig_vectors_low[..., :, lvl_down].transpose(-1, -2)
-        high_down = eig_vectors_high[..., :, lvl_down].transpose(-1, -2)
-        low_up = eig_vectors_low[..., :, lvl_up].transpose(-1, -2)
-        high_up = eig_vectors_high[..., :, lvl_up].transpose(-1, -2)
+        rd = actual_rows[unstable]
+        exact_e, exact_v = diagonalize(torch.addcmul(
+            F[rd], Gz[rd], resonance[unstable, None, None]))
+        energies[unstable] = exact_e
+        if basis is not None:
+            basis[unstable] = exact_v
+        else:
+            index = torch.arange(unstable.numel(), device=unstable.device)
+            left[unstable] = exact_v[index, :, u[unstable]]
+            right[unstable] = exact_v[index, :, v[unstable]]
 
-        vectors_u = self._interpolate_vectors(low_down, high_down, weights_low, weights_high)
-        vectors_v = self._interpolate_vectors(low_up, high_up, weights_low, weights_high)
+    def _interpolate_states(
+            self, low: _Knot, high: _Knot, row: torch.Tensor,
+            u: torch.Tensor, v: torch.Tensor, t: torch.Tensor, width: torch.Tensor,
+            F: torch.Tensor, Gz: torch.Tensor, actual_rows: torch.Tensor,
+            resonance: torch.Tensor, diagonalize: _Diagonalize
+    ) -> tuple[torch.Tensor, _OptionalTensor, _OptionalTensor, _OptionalTensor]:
+        """Calculate the energies and requested eigenvectors for a batch of resonances.
 
-        return vectors_u, vectors_v
+        Use cubic Hermite interpolation for energies and phase-aligned linear
+        interpolation for eigenvectors. Replace only unstable results by
+        diagonalization. The output flag determines which eigenvectors are
+        interpolated, not whether diagonalization is required.
 
-    def _compute_eigenvectors(
-            self,
-            eig_vectors_low: torch.Tensor, eig_vectors_high: torch.Tensor,
-            lvl_down: torch.Tensor, lvl_up: torch.Tensor,
-            step_B: torch.Tensor) -> tuple[tuple[torch.Tensor, torch.Tensor], tp.Union[torch.Tensor, None]]:
+        :param low: Lower endpoint knot of the current interval batch.
+        :param high: Upper endpoint knot of the current interval batch.
+        :param row: Interval index of each resonance, shape [R].
+        :param u: Lower state indexes, shape [R].
+        :param v: Upper state indexes, shape [R].
+        :param t: Normalized resonance field coordinates, shape [R].
+        :param width: Field interval widths, shape [R].
+        :param F: Field-independent Hamiltonian, shape [N, K, K].
+        :param Gz: Zeeman coefficient, shape [N, K, K].
+        :param actual_rows: Local Hamiltonian row indexes, shape [R].
+        :param resonance: Estimated resonance fields, shape [R].
+        :param diagonalize: Callable returning eigenvalues and column eigenvectors.
+        :return: Tuple (energies, left, right, basis). Energies have shape
+            [R, K]. If full output is requested, basis has shape [R, K, K]
+            and left and right are None; otherwise basis is None and the
+            transition eigenvectors have shape [R, K].
         """
-        :param eig_vectors_low:
-
-        :param eig_vectors_high:
-        :param lvl_down:
-        :param lvl_up:
-        :param step_B:
-        :return: Eigen vectors only states that includes in transitions.
-        The shape is [..., num_transitions, N, ], where N is spin system dimension
-        The first tensor is low states,
-        the second vector is high states
-        """
-        weights_low, weights_high = self._compute_linear_interpolation_weights(step_B)
-        vectors_u, vectors_v = self._compute_eigenvectors_transitions(eig_vectors_low, eig_vectors_high,
-                                                                      lvl_down, lvl_up, weights_low, weights_high)
-
+        energies = self._interpolate_energies(low, high, row, width, t)
+        basis: _OptionalTensor = None
+        left: _OptionalTensor = None
+        right: _OptionalTensor = None
         if self.output_full_eigenvector:
-            vector_full_system = self._compute_eigenvector_full_system(eig_vectors_low, eig_vectors_high,
-                                                                       lvl_down, lvl_up, weights_low, weights_high)
+            basis, unstable = self._interpolate_full_basis(low, high, row, t)
         else:
-            vector_full_system = None
+            left, right, unstable = self._interpolate_transition_vectors(low, high, row, u, v, t)
+        if unstable.numel():
+            self._replace_unstable_eigensystems(
+                F, Gz, actual_rows, resonance, u, v, unstable,
+                diagonalize, energies, left, right, basis)
+        return energies, left, right, basis
 
-        return (vectors_u, vectors_v), vector_full_system
+    def iter_records(self, low: _Knot, high: _Knot, rows: torch.Tensor, finished: torch.Tensor,
+                     F: torch.Tensor, Gz: torch.Tensor, diagonalize: _Diagonalize,
+                     baseline: _OptionalTensor, derivatives: _OptionalTensor,
+                     offset: tp.Union[int, torch.Tensor], unit: torch.Tensor,
+                     native: tp.Optional[_NativeScreen]) -> tp.Iterator[_Record]:
+        """Yield resonance records from terminal intervals.
 
-    def _apply_roots_valid_mask(self, mask_trans: torch.Tensor, mask_trans_i: torch.Tensor,
-                               mask_triu: torch.Tensor, step_B: torch.Tensor) -> tuple[
-        torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Apply transition mask filtering and update related tensors
-        efficiently.
+        Screen candidate state pairs, locate the roots of their Hermite
+        resonance polynomials, and calculate B_res = B_low + t*delta_B.
+        Interpolate all located resonance energies and requested eigenvectors
+        together, with selective diagonalization for unstable eigenvector interpolation.
+        Several records may share a global transition key when looping occurs.
 
-        :param mask_trans: Current transition mask [batch_size, num_transitions]
-        :param mask_trans_i: New mask to apply [batch_size, num_transitions]
-        :param mask_triu: Upper triangular mask to update [num_transitions]
-        :param step_B: Magnetic field steps to filter [batch_size, num_transitions]
-        :return:
-        tuple: (filtered_mask_trans, updated_mask_triu, filtered_step_B)
+        :param low: Lower endpoint knot of the current interval batch.
+        :param high: Upper endpoint knot of the current interval batch.
+        :param rows: Local Hamiltonian row indexes, shape [N].
+        :param finished: Ordered indexes of terminal intervals, shape [M].
+        :param F: Field-independent Hamiltonian, shape [L, K, K].
+        :param Gz: Zeeman coefficient, shape [L, K, K].
+        :param diagonalize: Callable returning eigenvalues and column eigenvectors.
+        :param baseline: Optional looping flags, shape [L].
+        :param derivatives: Optional normalized maximum absolute energy
+            derivatives lambda, shape [L].
+        :param offset: Global row offset or tensor mapping local indexes to
+            global indexes, shape [L] when a tensor.
+        :param unit: Scalar normalized resonance frequency (equal to 1).
+        :param native: Optional native transition screening operator.
+        :return: Iterator yielding (global transition key, field, energies,
+            lower eigenvector, upper eigenvector, full basis). When the full
+            basis is stored, transition eigenvectors are extracted during assembly.
         """
-        return mask_trans, mask_triu, step_B
+        span = high.field - low.field
+        candidates = self._find_candidate_transitions(
+            low, high, rows, finished, span, baseline, derivatives, unit, native)
+        if candidates is None:
+            return
+        roots = self._find_interval_roots(low, high, span, *candidates)
+        if roots is None:
+            return
+        row, pair, t = roots
+        lower, upper = self._pairs
+        u, v = lower[pair], upper[pair]
+        widths = span[row]
+        resonance = low.field[row] + t * widths
+        actual_rows = rows[row]
+        global_rows = actual_rows + offset if isinstance(offset, int) else offset[actual_rows]
+        key = global_rows * self._pairs.shape[-1] + pair
 
-    def _split_batch(self, mask_trans: torch.Tensor,
-                     mask_triu: torch.Tensor,
-                     row_indexes: torch.Tensor):
-        """
-        Am mask_trans: The mask of True and False of real transitions.
-
-        The shape is [..., n],
-    where n is valid columns number
-    :param mask_triu: The mask of True and False. The shape is [N], where N is number of all transitions.
-    The number of True == n
-    :param row_indexes: The indexes where batch was computed. The shape is [...].
-    It shows what transitions among global transitions are considered. indexes[indexes==True].shape = [...]
-    :return: tuple[mask_triu_updated, row_indexes]
-
-    This musk split the data into sub-batches that for each sub-batch all transitions occurse.
-    For example:
-        mask_trans = torch.tensor([
-        [True, False, False],
-        [True, False, False],
-
-        [True, True, True],
-        [True, True, True],
-
-        [True, False, True],
-        [True, False, True],
-
-        [False, False, True],
-        ])
-
-        and mask_triu = torch.Tensor([False, False, True, True, True, False])
-        and batch.shape = [7, 3, ...]
-
-    Then in the output the data must be splitted into 4 parts with repect to:
-        [True, False, False],
-        [True, False, False],
-        with corresponding mask_triu_updated = torch.Tensor([False, False, True, False, False, False])
-                              and batch_updated.shape = [2, 1, ...]
-
-        [True, True, True],
-        [True, True, True],
-        with corresponding mask_triu_updated = torch.Tensor([False, False, True, True, True, False])
-                            and batch_updated.shape = [2, 3, ...]
-
-        [True, False, True],
-        [True, False, True],
-        with corresponding mask_triu_updated = torch.Tensor([False, False, True, False, True, False])
-                             and batch_updated.shape = [2, 2, ...]
-
-        [Flase, False, True],
-        with corresponding mask_triu_updated = torch.Tensor([False, False, False, False, True, False])
-                             and batch_updated.shape = [1, 1, ...]
-        """
-        original_shape = mask_trans.shape
-        flattened_mask = mask_trans.view(-1, original_shape[-1])
-        n = original_shape[-1]
-
-        if n <= 63:
-            ar = torch.arange(n, dtype=torch.long, device=flattened_mask.device)
-            pattern_int = (flattened_mask.long() << ar).sum(dim=-1)
-            unique_ints, inverse_indices, counts = torch.unique(pattern_int, return_inverse=True, return_counts=True)
-            use_bitpack = True
-        else:
-            mask_patterns = flattened_mask.int()
-            unique_patterns, inverse_indices, counts = torch.unique(mask_patterns, dim=0, return_inverse=True,
-                                                                    return_counts=True)
-            use_bitpack = False
-
-        triu_true_positions = torch.where(mask_triu)[0]
-        num_unique = len(counts)
-        result = []
-        for pattern_idx in range(num_unique):
-            if use_bitpack:
-                unique_int = unique_ints[pattern_idx]
-                if unique_int == 0:
-                    continue
-                bit_mask = ((unique_int >> ar) & 1).bool()
-                pattern_true_indices = torch.where(bit_mask)[0]
-            else:
-                current_pattern = unique_patterns[pattern_idx].bool()
-                if not current_pattern.any():
-                    continue
-                pattern_true_indices = torch.where(current_pattern)[0]
-
-            pattern_local_indices = torch.where(inverse_indices == pattern_idx)[0]
-            if len(pattern_local_indices) == 0:
-                continue
-
-            row_global_pattern_indices = row_indexes.index_select(0, pattern_local_indices)
-
-            mask_triu_updated = torch.zeros_like(mask_triu)
-            if len(pattern_true_indices) > 0:
-                pos_to_set = triu_true_positions[pattern_true_indices]
-                mask_triu_updated[pos_to_set] = True
-            result.append((mask_triu_updated, row_global_pattern_indices, pattern_local_indices, pattern_true_indices))
-        return result
-
-    def _get_resonance_data(self, resonance_field_data, mask_triu, mask_trans, row_indexes):
-        result = []
-        for step_B, mask_trans_i in resonance_field_data:
-            mask_trans_updated, mask_triu_updated, step_B_updated = self._apply_roots_valid_mask(
-                mask_trans, mask_trans_i, mask_triu, step_B
-            )
-
-            batch_items = self._split_batch(
-                mask_trans_updated, mask_triu_updated, row_indexes
-            )
-
-            for item in batch_items:
-                mask_triu_new, row_indexes_new, pattern_local_indices, pattern_true_indices = item
-                result.append((
-                    mask_triu_new,
-                    row_indexes_new,
-                    pattern_local_indices,
-                    pattern_true_indices,
-                    step_B_updated
-                ))
-        return result
-
-    def _iterate_batch(self,
-                       batch: tuple[
-                                tuple[torch.Tensor, torch.Tensor],
-                                tuple[torch.Tensor, torch.Tensor],
-                                tuple[torch.Tensor, torch.Tensor],
-                                tuple[torch.Tensor, torch.Tensor],
-                                torch.Tensor],
-                       resonance_frequency: torch.Tensor,
-                       baseline_sign: tp.Optional[torch.Tensor], derivative_max: tp.Optional[torch.Tensor]) ->\
-            list[tuple[
-                    tuple[torch.Tensor, torch.Tensor],
-                    tuple[torch.Tensor, torch.Tensor],
-                    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tp.Union[torch.Tensor, None]]]:
-        """
-        :param batch: Tuple with the parameters of the interval:
-
-             (eig_values_low, eig_values_high) - eigen values of Hamiltonian
-             at the low and high magnetic fields
-             (eig_vectors_low, eig_vectors_high) - eigen vectors of Hamiltonian
-             at the low and high magnetic fields
-             (energy_derivatives_low, energy_derivatives_high) - the derivatives of the energy at
-             low and high magnetic field
-             (energy_derivatives_low, energy_derivatives_high) - the derivatives of the energy
-             at low and high magnetic field
-             (magnetic field low, magnetic field high) - the low and high magnetic fields
-             indexes, where mask is valid
-        :param resonance_frequency: the resonance frequency
-        args are additional arguments to compute resonance mask
-        :return:
-        """
-        eig_values_low, eig_values_high, eig_vectors_low, eig_vectors_high, deriv_low, deriv_high,\
-            B_low, B_high, row_indexes, delta_B, lvl_down, lvl_up = self._prepare_inputs(batch)
-
-
-        diff_eig_low, diff_eig_high, diff_deriv_low, diff_deriv_high =\
-            self._compute_raw_differences(eig_values_low, eig_values_high, deriv_low, deriv_high, lvl_down, lvl_up)
-
-        mask_res = self.get_resonance_mask(diff_eig_low, diff_eig_high, B_low, B_high,
-                                           resonance_frequency, row_indexes, baseline_sign, derivative_max)
-
-        mask_triu, mask_trans = self._split_mask(mask_res)
-
-        diff_eig_low = diff_eig_low[mask_res]
-        diff_eig_high = diff_eig_high[mask_res]
-
-        diff_deriv_low = (delta_B * diff_deriv_low).squeeze(-2)[mask_res]
-        diff_deriv_high = (delta_B * diff_deriv_high).squeeze(-2)[mask_res]
-        resonance_field_data = self._compute_resonance_fields(diff_eig_low, diff_eig_high, diff_deriv_low,
-                                    diff_deriv_high, mask_trans, resonance_frequency)
-
-        resonance_field_data = self._get_resonance_data(resonance_field_data, mask_triu, mask_trans, row_indexes)
-
-        original_shape = mask_trans.shape
-        outputs = []
-        #for mask_triu_new, row_indexes_new, pattern_local_indices, pattern_true_indices, step_B in resonance_field_data[2:]:
-        scaled_deriv_low = delta_B * deriv_low
-        scaled_deriv_high = delta_B * deriv_high
-        for mask_triu_new, row_indexes_new, pattern_local_indices, pattern_true_indices, step_B in resonance_field_data:
-            row_idx = pattern_local_indices.view(-1, 1)
-            col_idx = pattern_true_indices.view(1, -1)
-            idx = [slice(None)] * len(original_shape)
-            idx[0] = row_idx
-            idx[-1] = col_idx
-            step_B_new = step_B[tuple(idx)]
-
-            if len(original_shape) == 2:
-                rows = pattern_local_indices
-                resonance_energies_new = self._compute_resonance_energies(
-                    step_B_new,
-                    eig_values_low.index_select(0, rows), eig_values_high.index_select(0, rows),
-                    scaled_deriv_low.index_select(0, rows), scaled_deriv_high.index_select(0, rows))
-                Bres = B_low.index_select(0, rows).squeeze(dim=-1) +\
-                    step_B_new * delta_B.index_select(0, rows).squeeze(dim=-1)
-            else:
-                resonance_energies = self._compute_resonance_energies(
-                    step_B, eig_values_low, eig_values_high, scaled_deriv_low, scaled_deriv_high)
-                Bres = B_low.squeeze(dim=-1) + step_B * delta_B.squeeze(dim=-1)
-                resonance_energies_new = resonance_energies[tuple(idx)]
-                Bres = Bres[tuple(idx)]
-
-
-            eig_vectors_low_new = eig_vectors_low[pattern_local_indices]
-            eig_vectors_high_new = eig_vectors_high[pattern_local_indices]
-
-            valid_lvl_down = lvl_down[mask_triu_new]
-            valid_lvl_up = lvl_up[mask_triu_new]
-
-            (vectors_u, vectors_v), vector_full_system = self._compute_eigenvectors(
-                eig_vectors_low_new, eig_vectors_high_new, valid_lvl_down, valid_lvl_up, step_B_new)
-            out_res = (
-                (vectors_u, vectors_v),
-                (valid_lvl_down, valid_lvl_up),
-                Bres, mask_triu_new,
-                row_indexes_new,
-                resonance_energies_new,
-                vector_full_system
-            )
-            outputs.append(out_res)
-        return outputs
-
-    def forward(self, batches, resonance_frequency,
-                baselign_sign: tp.Optional[torch.Tensor] = None,
-                derivative_max: tp.Optional[torch.Tensor] = None
-                ):
-        return list(chain.from_iterable(
-            self._iterate_batch(batch, resonance_frequency, baselign_sign, derivative_max)
-            for batch in batches
-        ))
+        energies, left, right, basis = self._interpolate_states(
+            low, high, row, u, v, t, widths, F, Gz, actual_rows, resonance, diagonalize)
+        yield key, resonance, energies, left, right, basis
 
 
 class GeneralResonanceLocator(BaseResonanceLocator):
-    def _find_three_roots(self, a: torch.Tensor, p: torch.Tensor, q: torch.Tensor):
-        """Coefficients of 3-order polynomial."""
-        p_m3 = torch.sqrt(-p / 3)
+    """Locate resonance fields when looping transitions are possible."""
 
-        acos_argument = (-q / 2) / (p_m3 ** 3)
-        acos_argument = torch.clamp(acos_argument, -1.0, 1.0)
+    def get_resonance_mask(self, low: torch.Tensor, high: torch.Tensor, frequency: torch.Tensor,
+                           baseline_sign: _OptionalTensor, derivative_max: _OptionalTensor,
+                           span: torch.Tensor, native: tp.Optional[_NativeScreen]) -> torch.Tensor:
+        """Select possible resonances by sign changes and the rapid variation criterion.
 
-        phi = torch.acos(acos_argument)
-        t1 = 2 * p_m3 * torch.cos(phi / 3) - a / 3
-        t2 = 2 * p_m3 * torch.cos((phi + 2 * torch.pi) / 3) - a / 3
-        t3 = 2 * p_m3 * torch.cos((phi + 4 * torch.pi) / 3) - a / 3
-
-        roots_case1 = torch.stack([t1, t2, t3], dim=-1)  # (..., 3)
-        return roots_case1
-
-    def _filter_three_roots(self, three_roots: torch.Tensor) -> torch.Tensor:
-        """Filter three toorch to make number of inf less.
-
-        :param three_roots: The tensor with the shape [N, 3]. The root
-            can be number or inf
-        :return: three_roots with minima infs
+        :param low: Sorted energies at the lower magnetic field, shape [N, K].
+        :param high: Sorted energies at the upper magnetic field, shape [N, K].
+        :param frequency: Scalar resonance frequency, in the same units as the energies.
+        :param baseline_sign: Optional Boolean flags indicating possible looping transitions, shape [N].
+        :param derivative_max: Optional maximum absolute state energy derivative lambda, shape [N].
+        :param span: Field interval width, shape [N].
+        :param native: Optional native screening operator; None selects PyTorch.
+        :return: Boolean candidate mask with shape [N, num_pairs].
         """
-        inf_mask = torch.isinf(three_roots)
-        perm = inf_mask.int().argsort(dim=-1)
-        three_roots = torch.gather(three_roots, dim=-1, index=perm)
-        mask = ~torch.all(torch.isinf(three_roots), dim=0)
-        three_roots = three_roots[:, mask]
-        return three_roots
+        if baseline_sign is None or derivative_max is None:
+            raise ValueError("General locator requires looping flags and derivative bounds.")
+        return self._screen_transitions(low, high, frequency, 2 * derivative_max * span, baseline_sign, native)
 
-    def _compute_resonance_fields(self, diff_eig_low, diff_eig_high, diff_deriv_low,
-                                  diff_deriv_high, mask_trans, resonance_frequency):
-        results = self._find_resonance_roots(diff_eig_low, diff_eig_high,
-                                             diff_deriv_low, diff_deriv_high,
-                                             resonance_frequency)
-        if not results or all(roots.numel() == 0 for roots, _ in results):
-            return []
-        outs = []
-        for roots, mask_roots in results:
-            pair_mask = torch.clone(mask_trans)
-            step_B = torch.full_like(mask_trans, float('nan'), dtype=resonance_frequency.dtype)
-            pair_mask[mask_trans] = mask_roots
-            step_B[pair_mask] = roots
-            outs.append((step_B, pair_mask))
-        return outs
+    def _roots_in_segments(self, coefficients: _Coefficients, nodes: torch.Tensor,
+                           exact_high: torch.Tensor, tolerance: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Locate roots in nonempty segments with a sign change or one endpoint root.
 
-    def _prepare_roots_mask_batch(self, three_roots: torch.Tensor, one_root: torch.Tensor,
-                                  mask_three_roots: torch.Tensor, mask_one_root: torch.Tensor) ->\
-            list[tuple[torch.Tensor, torch.Tensor]]:
+        A segment with both endpoint values within tolerance is not reported,
+        since the isolated roots cannot be resolved by this criterion.
+
+        :param coefficients: Tuple (a, b, c, d) of cubic polynomial coefficients, each shape [N].
+        :param nodes: Ordered segment boundaries, shape [N, num_nodes].
+        :param exact_high: Resonance function at t = 1, evaluated from the upper endpoint energies.
+        :param tolerance: Residual tolerance per polynomial.
+        :return: Polynomial indexes and normalized roots, both shape [num_roots].
         """
-        :param three_roots: The tensor with the shape [N, 3].
+        a, b, c, d = coefficients
+        values = self._evaluate(a[:, None], b[:, None], c[:, None], d[:, None], nodes)
+        values[:, 0] = d
+        values = torch.where(nodes == 1, exact_high[:, None], values)
+        low, high = nodes[:, :-1], nodes[:, 1:]
+        at_low, at_high = values[:, :-1], values[:, 1:]
+        left_zero, right_zero = at_low.abs() <= tolerance[:, None], at_high.abs() <= tolerance[:, None]
+        sign_change = (at_low < 0) != (at_high < 0)
+        valid = (high > low) & ((left_zero ^ right_zero) | (sign_change & ~(left_zero & right_zero)))
+        ids, segment = valid.nonzero(as_tuple=True)
+        coefficients = (a[ids], b[ids], c[ids], d[ids])
+        roots = self._find_one_root_newton(coefficients, low[ids, segment], high[ids, segment],
+                                         at_low[ids, segment], at_high[ids, segment], tolerance[ids])
+        return ids, roots
 
-        The root can be number or inf
-        :param one_root: The tensor with the shape [M, 1].
-        :param mask_three_roots: The mask where can be three roots. The shape [N + M]
-        :param mask_one_root: ~mask_three_roots: The mask where can be only one root. The shape [N + M]
-        :return: the list of the next pairs:
-        (roots, mask), where mask has shape [N + M], roots has shape [K], where K is number of True in the mask
+    def _find_resonance_roots(self, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, d: torch.Tensor,
+                              exact_high: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Find Hermite roots for transitions for which looping resonances are possible.
+
+        For P(t) = a*t**3 + b*t**2 + c*t + d, calculate the stationary points
+        from P'(t) = 3*a*t**2 + 2*b*t + c = 0. If a = 0, solve the linear
+        derivative equation. A stable quadratic formula is used when a != 0.
+        The real stationary points in (0, 1), together with 0 and 1, divide
+        the interval into monotonic segments. Each segment with a sign change
+        or one endpoint within tolerance is solved by safeguarded Newton-Raphson.
+        A cubic can have up to three distinct roots. Repeated boundary roots are
+        removed during result assembly. Segments with both endpoint residuals
+        within tolerance are numerically unresolved and are not reported.
+        The roots refer to the interpolated polynomial, not the exact Hamiltonian.
+
+        :param a: Cubic coefficient.
+        :param b: Quadratic coefficient.
+        :param c: Linear coefficient.
+        :param d: Constant coefficient.
+        :param exact_high: Resonance function at t = 1, evaluated from the upper endpoint energies.
+        :return: Candidate polynomial indexes and corresponding normalized roots, both shape [num_roots].
         """
-        three_roots = self._filter_three_roots(three_roots)
-        lines = mask_three_roots.shape[0]
-        columns = three_roots.shape[-1]
-
-        out_columns = columns if columns > 0 else 1
-        full_roots = torch.full(
-            (lines, out_columns),
-            float('nan'),
-            dtype=three_roots.dtype,
-            device=three_roots.device
-        )
-        if columns > 0:
-            full_roots[mask_three_roots] = three_roots
-
-        full_roots[mask_one_root, 0] = one_root.squeeze(-1)
-        valid = full_roots.ge(0.0) & full_roots.le(1.0)
-        result = []
-        for i in range(valid.shape[-1]):
-            mask = valid[:, i]  # shape [B]
-            roots = full_roots[mask, i]  # 1D tensor of valid roots in slot i
-            result.append((roots, mask))
-        return result
-
-    def _find_resonance_roots(self, diff_eig_low: torch.Tensor,
-                                     diff_eig_high: torch.Tensor,
-                                     diff_deriv_low: torch.Tensor,
-                                     diff_deriv_high: torch.Tensor,
-                                     resonance_frequency: torch.Tensor):
-        """Finds the magnetic field value (B_mid) where a resonance occurs by
-        solving a cubic equation.
-
-        using the Newton–Raphson method. It suggested that the resonance point is just one
-
-        The cubic polynomial is defined by:
-            p3 * t^3 + p2 * t^2 + p1 * t + p0 = 0
-        with coefficients constructed from the input parameters:
-            p3 = 2 * diff_eig_low - 2 * diff_eig_high + diff_deriv_low + diff_deriv_high
-            p2 = -3 * diff_eig_low + 3 * diff_eig_high - 2 * diff_deriv_low - diff_deriv_high
-            p1 = diff_deriv_low
-            p0 = diff_eig_low - target_resonance
-
-        :param diff_eig_low: Difference of eigenvalues at B_min for the pair, shape compatible with u and v.
-        :param diff_eig_high: Difference of eigenvalues at B_max for the pair.
-        :param diff_deriv_low: Difference of derivatives at B_min for the pair.
-        :param diff_deriv_high: Difference of derivatives at B_max for the pair.
-        :param resonance_frequency: The resonance frequency (or energy) to be reached.
-        :return: list of tuples (magnetic field, mask)
-        Estimated magnetic field values where resonance occurs, shape matching input pair dimensions.
-        and mask where transition occurs
-        """
-        eps = torch.tensor(1e-11, device=diff_eig_high.device)
-        tresshold = torch.tensor(1e-10, device=diff_eig_high.device)
-        coef_3, coef_2, coef_1, coef_0 = self._compute_cubic_polinomial_coeffs(
-            diff_eig_low, diff_eig_high, diff_deriv_low, diff_deriv_high)
-        coef_0 = coef_0 - resonance_frequency
-
-        torch.where(coef_3.abs() >= tresshold, coef_3, eps, out=coef_3)
-        a = coef_2 / coef_3
-        b = coef_1 / coef_3
-        c = coef_0 / coef_3
-
-        p = b - a ** 2 / 3
-        q = (2 * a ** 3) / 27 - (a * b) / 3 + c
-
-        discriminant = (q / 2) ** 2 + (p / 3) ** 3
-
-        mask_three_roots = discriminant <= 0
-        mask_one_root = ~mask_three_roots
-        roots_case1 = torch.empty((mask_three_roots.sum(), 3), dtype=a.dtype, device=a.device).fill_(float('inf'))
-        roots_case2 = torch.empty((mask_one_root.sum(), 1), dtype=a.dtype, device=a.device).fill_(float('inf'))
-        if mask_three_roots.any():
-            roots_case1 = self._find_three_roots(a[mask_three_roots], p[mask_three_roots], q[mask_three_roots])
-            roots_in_interval = roots_case1.ge(0.0) & roots_case1.le(1.0)
-
-            roots_case1 = torch.where(roots_in_interval, roots_case1, torch.full_like(roots_case1, float('inf')))
-
-        if mask_one_root.any():
-            roots_case2 = self._find_one_root_newton(coef_3[mask_one_root],
-                                                     coef_2[mask_one_root],
-                                                     coef_1[mask_one_root],
-                                                     coef_0[mask_one_root]).unsqueeze(-1)
-
-        result = self._prepare_roots_mask_batch(roots_case1, roots_case2, mask_three_roots, mask_one_root)
-        return result
-
-    def _has_rapid_variation(self, res_low: torch.Tensor, res_high: torch.Tensor,
-                            B_low: torch.Tensor, B_high: torch.Tensor, deriv_max: torch.Tensor) -> torch.Tensor:
-        """Calculate the criteria that delta_1N < resonance_frequency.
-
-        :param res_low: resonance function for the lower magnetic field in the interval. The shape is [..., num_pairs],
-        where K is spin system dimension
-        :param res_high: resonance function for the higher magnetic field in the interval. The shape is [..., num_pairs],
-        where K is spin system dimension
-        :param deriv_max: It is a maxima of energy derevative En'(infinity).
-        The calculations can be found in original article. The shape is [...]
-        :param B_low: It is minima magnetic field of the interval. The shape is [..., 1, 1]
-        :param B_high: It is maxima magnetic field of the interval. The shape is [..., 1, 1]
-        :return: mask with the shape [...]. If the value is True, the segment could be bisected further.
-        """
-        threshold = (deriv_max * (B_high - B_low).squeeze()).unsqueeze(-1)
-        mask = ((res_low + res_high) / 2).abs() <= threshold
-        return mask
-
-    def get_resonance_mask(self, diff_eig_low: torch.Tensor,
-                           diff_eig_high: torch.Tensor,
-                           B_low: torch.Tensor, B_high: torch.Tensor,
-                           resonance_frequency: torch.Tensor, row_indexes: torch.Tensor,
-                           baseline_sign_mask: torch.Tensor, deriv_max: torch.Tensor):
-        """
-        :param diff_eig_low:
-
-        :param diff_eig_high:
-        :param resonance_frequency:
-        :return:
-        """
-        res_high = diff_eig_high - resonance_frequency
-        res_low = diff_eig_low - resonance_frequency
-        mask_sign_change = (res_low * res_high <= 0)
-        mask_delta = self._has_rapid_variation(res_low, res_high, B_low, B_high, deriv_max.index_select(0, row_indexes))
-        return torch.where(baseline_sign_mask.index_select(0, row_indexes).unsqueeze(-1), mask_delta, mask_sign_change)
-
-    def _apply_roots_valid_mask(self, mask_trans: torch.Tensor, mask_trans_i: torch.Tensor,
-                               mask_triu: torch.Tensor, step_B: torch.Tensor) ->\
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Apply transition mask filtering and update related tensors
-        efficiently.
-
-        :param mask_trans: Boolean current transition mask [batch_size, num of old valid transitions]
-        :param mask_trans_i: Boolean New mask to apply [batch_size, num of new valid transitions]
-        :param mask_triu: Boolean upper triangular mask to update [num of all possible transitions]
-        :param step_B: Magnetic field steps to filter [batch_size, num of old valid transitions]
-        :return:
-        tuple: (filtered_mask_trans, updated_mask_triu, filtered_step_B)
-        """
-        mask_triu_updated = mask_triu.clone()
-        combined_mask = mask_trans & mask_trans_i
-        active_transitions = combined_mask.any(dim=-2)
-        filtered_mask_trans = combined_mask[..., active_transitions]
-        filtered_step_B = step_B[..., active_transitions]
-        mask_triu_updated[mask_triu] = active_transitions
-        return filtered_mask_trans, mask_triu_updated, filtered_step_B
+        tolerance = self._root_tolerance(a, b, c, d)
+        zero, one = torch.zeros_like(d), torch.ones_like(d)
+        qa, qb = 3 * a, 2 * b
+        disc = qb.square() - 4 * qa * c
+        q = -0.5 * (qb + torch.copysign(disc.clamp_min(0).sqrt(), qb))
+        first = torch.where(qa != 0, q / qa, -c / qb)
+        second = torch.where((qa != 0) & (q != 0), c / q, 1.0)
+        first = torch.where((disc >= 0) & (first > 0) & (first < 1), first, 1.0)
+        second = torch.where((disc >= 0) & (second > 0) & (second < 1), second, 1.0)
+        nodes = torch.stack((zero, torch.minimum(first, second), torch.maximum(first, second), one), dim=-1)
+        return self._roots_in_segments((a, b, c, d), nodes, exact_high, tolerance)
 
 
 class ResField(nn.Module):
-    """Computes resonance fields, transition eigenvectors, and associated
-    resonance energies for a spin system.
+    """Find field-swept resonances with separate looping and non-looping searches."""
 
-    over a user-defined magnetic field interval using a robust root-finding algorithm based on adaptive interval bisection
-    and cubic interpolation of energy differences.
+    def __init__(self, spin_system_dim: int, mesh_size: torch.Size, batch_dims: tp.Sequence[int],
+                 eigen_finder: tp.Optional[BaseEigenSolver] = None,
+                 output_full_eigenvector: bool = False, r_tol: float = 1e-05,
+                 splitting_max_iterations: int = 20, chunk_size: tp.Optional[tp.Union[int, str]] = None,
+                 device: torch.device = torch.device('cpu'), dtype: torch.dtype = torch.float32) -> None:
+        """Initialize the field-swept resonance solver with separate search branches.
 
-    This class implements a two-stage numerical procedure:
-
-    1. **Resonance Interval Detection**:
-       Using either a general or zero-field-free solver, it identifies subintervals of the magnetic field range
-       where transitions satisfying the resonance condition (energy difference equals the target resonance frequency)
-       may exist.
-
-    2. **Resonance Field Localization**:
-       Within each candidate interval, the resonance field is computed by solving a cubic interpolant
-       of the energy difference between two spin levels as a function of magnetic field. .
-
-    The output includes:
-      - Eigenvectors of lower and upper states involved in each transition,
-      - Indices of the corresponding energy levels,
-      - Resonance magnetic fields,
-      - Resonance energies (equal to the input frequency within numerical tolerance),
-      - Optionally, full-system eigenvectors for all spin states at each resonance field
-      (if `output_full_eigenvector=True`).
-
-    The algorithm operates in batched mode over meshed field
-    configurations and supports arbitrary spin system dimensions.
-    """
-    def __init__(self, spin_system_dim: int,
-                 mesh_size: torch.Size,
-                 batch_dims: tp.Union[torch.Size, tuple],
-                 eigen_finder: BaseEigenSolver = EighEigenSolver(), output_full_eigenvector: bool = False,
-                 r_tol: float = 1e-5,
-                 splitting_max_iterations: int = 20,
-                 chunk_size: tp.Optional[tp.Union[int, str]] = None,
-                 device: torch.device = torch.device("cpu"),
-                 dtype: torch.dtype = torch.float32):
-        """Initialize the ResField resonance solver for spin systems.
-
-        :param spin_system_dim: Dimension of the Hilbert space of the spin system
-        (i.e., size N of the Hamiltonian matrices).
-        :type spin_system_dim: int
-        :param mesh_size: Shape of the spatial or parameter mesh over which resonance calculations are performed.
-                          Used during output aggregation to restore tensor layout.
-        :type mesh_size: torch.Size
-        :param batch_dims: Shape of the batch dimensions for vectorized computation
-        across multiple samples or configurations.
-        :type batch_dims: torch.Size or tuple of int
-        :param eigen_finder: Eigenvalue/eigenvector solver used internally for Hamiltonian diagonalization.
-                             Defaults to :class:`EighEigenSolver`, which uses :func:`torch.linalg.eigh`.
-        :type eigen_finder: BaseEigenSolver, optional
-        :param output_full_eigenvector: If True, the forward pass returns full eigenvector matrices
-        (for all energy levels)
-                                        at each resonance field. If False (default), only eigenvectors of the two states
-                                        involved in each transition are returned.
-        :type output_full_eigenvector: bool, optional
-
-        :param r_tol: relative tolerance of res-field sector computations
-        :type r_tol: float
-
-        :param splitting_max_iterations: maximum iterations of sectors splitting
-        :type splitting_max_iterations: int
-
-        :param chunk_size: Number of Hamiltonians (orientations and batch elements) processed together by the
-            interval solver and the locator. The intermediate interval data (eigenvalues, eigenvectors and
-            derivatives at the ends of every interval) are stored only for one chunk, so the chunk size bounds the
-            memory, while the final resonance data are identical for any chunk size.
-
-            - None: all Hamiltonians are processed together (one chunk).
-            - "auto": max(64, 65536 // spin_system_dim ** 2) Hamiltonians per chunk.
-            - int: the given number of Hamiltonians per chunk.
-        :type chunk_size: int, str or None, optional
-
-        :param device: Device on which all internal tensors and computations are allocated (e.g., CPU or CUDA).
-                       Default is CPU.
-        :type device: torch.device, optional
-        :param dtype: Floating-point data type for internal computations (e.g., ``torch.float32`` or ``torch.float64``).
-                      Complex counterparts (``torch.complex64``/``torch.complex128``)
-                      are derived automatically where needed.
-        :type dtype: torch.dtype, optional
+        :param spin_system_dim: Dimension K of the spin system.
+        :param mesh_size: Shape of the orientation mesh.
+        :param batch_dims: Shape of the independent sample dimensions.
+        :param eigen_finder: Optional eigensystem solver; None selects EighEigenSolver.
+        :param output_full_eigenvector: If True, return the full eigenvector matrix at each resonance field.
+        :param r_tol: Relative tolerance of the Hermite interpolation error.
+        :param splitting_max_iterations: Maximum subdivision depth.
+        :param chunk_size: Number of orientations per chunk, "auto", or None.
+        :param device: Device of the solver buffers.
+        :param dtype: Real floating-point dtype of the tolerance.
         """
         super().__init__()
-        self.register_buffer("spin_system_dim", torch.tensor(spin_system_dim))
+        self.register_buffer("spin_system_dim", torch.tensor(spin_system_dim, device=device))
+        self.mesh_size, self.batch_dims = tuple(mesh_size), tuple(batch_dims)
         self.output_full_eigenvector = output_full_eigenvector
-        self.general_solver = GeneralResonanceIntervalSolver(self.spin_system_dim, eigen_finder=eigen_finder,
-                                                             r_tol=r_tol, max_iterations=splitting_max_iterations,
-                                                             device=device, dtype=dtype)
+        self.general_solver = GeneralResonanceIntervalSolver(
+            spin_system_dim, eigen_finder, r_tol, splitting_max_iterations, device, dtype)
+        self.general_locator = GeneralResonanceLocator(spin_system_dim, output_full_eigenvector, device)
+        self.zerofree_solver = ZeroFreeResonanceIntervalSolver(
+            spin_system_dim, self.general_solver.eigen_finder, r_tol,
+            splitting_max_iterations, device, dtype)
+        self.zerofree_locator = BaseResonanceLocator(spin_system_dim, output_full_eigenvector, device)
+        if isinstance(chunk_size, str) and chunk_size.lower() == "auto":
+            chunk_size = max(64, 65536 // spin_system_dim ** 2)
+        if chunk_size is not None and (not isinstance(chunk_size, int) or chunk_size < 1):
+            raise ValueError("chunk_size must be a positive integer, 'auto', or None.")
+        self.chunk_size = chunk_size
+        self.register_buffer("_pairs", torch.triu_indices(spin_system_dim, spin_system_dim, 1, device=device),
+                             persistent=False)
+        if eigen_finder is not None:
+            self.general_solver.to(device=device)
 
-        self.general_locator = GeneralResonanceLocator(output_full_eigenvector=self.output_full_eigenvector,
-                                                       device=device, dtype=dtype)
+    @property
+    def interval_solver(self) -> GeneralResonanceIntervalSolver:
+        """Return the general interval solver (compatibility alias).
 
-        self.zerofree_solver = ZeroFreeResonanceIntervalSolver(self.spin_system_dim, eigen_finder=eigen_finder,
-                                                               r_tol=r_tol, max_iterations=splitting_max_iterations,
-                                                               device=device, dtype=dtype)
 
-        self.zerofree_locator = BaseResonanceLocator(output_full_eigenvector=self.output_full_eigenvector,
-                                                     device=device, dtype=dtype)
-        self.mesh_size = mesh_size
-        self.batch_dims = batch_dims
-        self.device = device
-        self.eigen_finder = eigen_finder
-        self.chunk_size = self._resolve_chunk_size(chunk_size, spin_system_dim)
-
-    def _solver_fabric(self, system, F: torch.Tensor, resonance_frequency: torch.Tensor)\
-            -> tuple[BaseResonanceIntervalSolver, BaseResonanceLocator, tuple[tp.Any]]:
+        :return: The general interval solver.
         """
-        :param F: The part of Hamiltonian that doesn't depend on the magnetic field.
+        return self.general_solver
 
-        :param resonance_frequency: The frequency of resonance
-        :return:
+    @property
+    def locator(self) -> GeneralResonanceLocator:
+        """Return the general resonance locator (compatibility alias).
+
+
+        :return: The general resonance locator.
         """
-        baselign_sign = self._compute_zero_field_resonance(F / resonance_frequency,
-                                                           resonance_frequency / resonance_frequency)
+        return self.general_locator
 
-        if baselign_sign.all():
-            locator = self.general_locator
-            interval_solver = self.general_solver
-            args = (baselign_sign.flatten(0, -1), system.calculate_derivative_max().flatten(0, -1) / resonance_frequency)
-        elif baselign_sign.any():
-            locator = self.general_locator
-            interval_solver = self.general_solver
-            args = (baselign_sign.flatten(0, -1), system.calculate_derivative_max().flatten(0, -1) / resonance_frequency)
-        else:
-            locator = self.zerofree_locator
-            interval_solver = self.zerofree_solver
-            args = (None, None)
+    @property
+    def device(self) -> torch.device:
+        """Return the device of the solver buffers.
 
-        return interval_solver, locator, args
+
+        :return: The current torch.device.
+        """
+        return self._pairs.device
+
+    @property
+    def eigen_finder(self) -> BaseEigenSolver:
+        """Return the shared eigensystem solver.
+
+
+        :return: The shared eigensystem solver.
+        """
+        return self.general_solver.eigen_finder
+
+    def _prepare_assembly_indexes(
+            self, batches: deque[_Record]
+    ) -> tuple[torch.Tensor, torch.Tensor, set[int], int]:
+        """Determine the output columns and destination indexes of resonance records.
+
+        Each record has an integer index equal to
+        row_index * pair_count + pair_index. Sort records by this index and
+        magnetic field. For each row and state pair, remove adjacent roots
+        B_i and B_j if
+
+            |B_i - B_j| <= 8 * eps * max(|B_i|, |B_j|),
+
+        where eps is the machine epsilon of the field dtype. Reserve for each
+        state pair as many output columns as the maximum number of retained
+        roots of that pair in any row.
+
+        :param batches: Deque of nonempty resonance records. The first two
+            tensors in each record contain integer indexes and resonance
+            fields, both of shape [M], where M is the number of roots.
+        :return: Tuple of state pair indexes [2, num_transitions], flattened
+            destination indexes [num_records] (-1 for removed records),
+            indexes of batches containing removed records, and num_transitions.
+        """
+        pairs = self._pairs
+        if not batches:
+            return pairs[:, :0], pairs[0, :0], set(), 0
+
+        pair_count = pairs.shape[-1]
+        ids = torch.cat([batch[0] for batch in batches])
+        roots = torch.cat([batch[1] for batch in batches])
+
+        perm = ids.argsort()
+        ordered = ids[perm]
+        if bool((ordered[:-1] == ordered[1:]).any()):
+            perm = roots.argsort(stable=True)
+            perm = perm[ids[perm].argsort(stable=True)]
+        ordered_ids, ordered_roots = ids[perm], roots[perm]
+
+        eps = 8 * torch.finfo(roots.dtype).eps
+        same = ordered_ids[:-1] == ordered_ids[1:]
+        near = ordered_roots.diff() <= eps * torch.maximum(
+            ordered_roots[:-1].abs(), ordered_roots[1:].abs())
+        keep = torch.cat((same.new_ones(1), ~(same & near)))
+        perm, ordered_ids = perm[keep], ordered_ids[keep]
+
+        pair = ordered_ids.remainder(pair_count)
+        starts = torch.cat((keep.new_ones(1), ordered_ids[1:] != ordered_ids[:-1]))
+        pos = torch.arange(perm.numel(), device=ids.device)
+        slot = pos - torch.where(starts, pos, 0).cummax(dim=0).values
+        counts = torch.zeros(pair_count, dtype=torch.long, device=ids.device)
+        counts.scatter_reduce_(0, pair, slot + 1, reduce="amax")
+        ncols = int(counts.sum())
+        column = (counts.cumsum(0) - counts)[pair] + slot
+        destinations = torch.full_like(ids, -1)
+        destinations[perm] = (ordered_ids // pair_count) * ncols + column
+        pairs = torch.repeat_interleave(pairs, counts, dim=1, output_size=ncols)
+
+        masked_batches: set[int] = set()
+        if perm.numel() != ids.numel():
+            ends = list(accumulate(batch[0].numel() for batch in batches))
+            dropped = (destinations < 0).nonzero(as_tuple=True)[0]
+            affected = torch.bucketize(dropped, ids.new_tensor(ends), right=True)
+            masked_batches = set(affected.unique().tolist())
+        return pairs, destinations, masked_batches, ncols
+
+    def _write_resonance_records(
+            self, batches: deque[_Record], destinations: torch.Tensor,
+            masked_batches: set[int], frequency: torch.Tensor,
+            fields: torch.Tensor, energies: torch.Tensor,
+            lower: torch.Tensor, upper: torch.Tensor, basis: _OptionalTensor) -> None:
+        """Write retained interpolated resonance records into preallocated tensors.
+
+        Filter only batches containing duplicate roots. The full basis, when
+        requested, is already calculated by the locator. Extract its transition
+        columns so that both returned representations use the same eigenvectors.
+        No Hamiltonian is diagonalized during assembly.
+
+        :param batches: Deque of resonance records, consumed by this method.
+        :param destinations: Flattened output indexes (-1 for removed records).
+        :param masked_batches: Indexes of batches containing removed roots.
+        :param frequency: Positive scalar resonance frequency.
+        :param fields: Output resonance fields.
+        :param energies: Output energies.
+        :param lower: Output lower state eigenvectors.
+        :param upper: Output upper state eigenvectors.
+        :param basis: Output full eigenvector matrices, or None.
+        """
+        cursor = 0
+        complex_dtype = lower.dtype
+        for batch in range(len(batches)):
+            ids, roots, e, u, v, vectors = batches.popleft()
+            dest = destinations[cursor:cursor + ids.numel()]
+            cursor += ids.numel()
+            if batch in masked_batches:
+                valid = (dest >= 0).nonzero(as_tuple=True)[0]
+                ids, roots, dest, e = (x.index_select(0, valid) for x in (ids, roots, dest, e))
+                if vectors is None:
+                    u, v = (x.index_select(0, valid) for x in (u, v))
+                else:
+                    vectors = vectors.index_select(0, valid)
+            fields[dest] = roots
+            energies[dest] = e * frequency
+            if basis is not None:
+                vectors = vectors.to(complex_dtype)
+                i, j = self._pairs[:, ids.remainder(self._pairs.shape[-1])]
+                ix = torch.arange(ids.numel(), device=ids.device)
+                basis[dest] = vectors
+                lower[dest], upper[dest] = vectors[ix, :, i], vectors[ix, :, j]
+            else:
+                lower[dest], upper[dest] = u.to(complex_dtype), v.to(complex_dtype)
+
+    def _assemble(self, batches: deque[_Record], frequency: torch.Tensor, F: torch.Tensor,
+                  Gz: torch.Tensor) -> _ResonanceData:
+        """Combine resonance records into tensors indexed by orientation and state pair.
+
+        Determine output indexes, allocate the output tensors once, and write
+        the retained records. Missing fields and energies are NaN; missing
+        eigenvectors are zero. Restore the batch and orientation dimensions
+        using views. The deque is consumed during assembly.
+
+        :param batches: Deque of resonance records.
+        :param frequency: Positive scalar resonance frequency, in the input energy units.
+        :param F: Field-independent Hamiltonian, shape [N, K, K].
+        :param Gz: Zeeman coefficient, shape [N, K, K], in frequency per field.
+        :return: Resonance data as described in ResField.forward().
+        """
+        dims = (*self.batch_dims, *self.mesh_size)
+        nrows, dim = math.prod(dims), F.shape[-1]
+        pairs, destinations, masked_batches, ncols = self._prepare_assembly_indexes(batches)
+        complex_dtype = torch.complex64 if F.real.dtype == torch.float32 else torch.complex128
+        fields = F.real.new_full((nrows * ncols,), torch.nan)
+        energies = F.real.new_full((nrows * ncols, dim), torch.nan)
+        lower = F.new_zeros((nrows * ncols, dim), dtype=complex_dtype)
+        upper = torch.zeros_like(lower)
+        basis = F.new_zeros((nrows * ncols, dim, dim), dtype=complex_dtype) if self.output_full_eigenvector else None
+        self._write_resonance_records(batches, destinations, masked_batches, frequency,
+                                      fields, energies, lower, upper, basis)
+        shape = (*dims, ncols)
+        return ((lower.view(*shape, dim), upper.view(*shape, dim)), (pairs[0], pairs[1]),
+                fields.view(shape), energies.view(*shape, dim),
+                None if basis is None else basis.view(*shape, dim, dim))
+
+    def _collect_resonance_records(
+            self, sample: spin_model.BaseSample, resonance_frequency: torch.Tensor,
+            B_low: torch.Tensor, B_high: torch.Tensor, F: torch.Tensor, Gz: torch.Tensor,
+            diagnostics: tp.Optional[_SearchDiagnostics] = None) -> deque[_Record]:
+        """Search the flattened magnetic field intervals in chunks.
+
+        Normalize the Hamiltonian of each chunk by the resonance frequency.
+        Classify each row using the total zero-field splitting. Assign rows
+        containing both positive and negative magnetic fields to the general
+        solver. Process the non-looping rows and the general rows separately.
+        Calculate the normalized maximum state energy derivative only once,
+        when the first chunk requiring the general solver is encountered.
+        The native screening operator is selected once for the complete search.
+
+        :param sample: Sample providing calculate_derivative_max().
+        :param resonance_frequency: Positive scalar resonance frequency.
+        :param B_low: Lower magnetic field of each interval, shape [N].
+        :param B_high: Upper magnetic field of each interval, shape [N].
+        :param F: Field-independent Hamiltonian, shape [N, K, K], in input frequency units.
+        :param Gz: Zeeman coefficient, shape [N, K, K], in frequency per field.
+        :param diagnostics: Optional search diagnostics shared by all chunks and search branches.
+        :return: Deque of resonance records with global row and state pair
+            indexes, unnormalized fields and normalized energies if stored.
+        """
+        dims = (*self.batch_dims, *self.mesh_size)
+        nrows = math.prod(dims)
+        unit = F.real.new_ones(())
+        native = _native_mask_operator("candidate_mask", F)
+        batches: deque[_Record] = deque()
+        step = self.chunk_size or max(nrows, 1)
+        derivative_max: _OptionalTensor = None
+        for first in range(0, nrows, step):
+            last = first + step
+            low, high = B_low[first:last], B_high[first:last]
+            f, g = F[first:last] / resonance_frequency, Gz[first:last] / resonance_frequency
+            loop = self._compute_zero_field_resonance(f, unit)
+            loop |= (low < 0) & (high > 0)
+
+            has_loop = bool(loop.any())
+            has_nonloop = not bool(loop.all()) if has_loop else True
+            if has_loop and derivative_max is None:
+                derivative_max = self._flatten(sample.calculate_derivative_max(), dims).to(
+                    device=F.device, dtype=F.real.dtype) / resonance_frequency
+            if has_nonloop:
+                selected = (~loop).nonzero(as_tuple=True)[0] if has_loop else None
+                self._search_branch(batches, self.zerofree_solver, self.zerofree_locator,
+                                    f, g, low, high, unit, native, first, selected,
+                                    diagnostics=diagnostics)
+            if has_loop:
+                selected = loop.nonzero(as_tuple=True)[0] if has_nonloop else None
+                self._search_branch(batches, self.general_solver, self.general_locator,
+                                    f, g, low, high, unit, native, first, selected,
+                                    loop, derivative_max[first:last], diagnostics)
+        return batches
+
+    def forward(self, sample: spin_model.BaseSample, resonance_frequency: torch.Tensor,
+                B_low: torch.Tensor, B_high: torch.Tensor, F: torch.Tensor, Gz: torch.Tensor) -> _ResonanceData:
+        """Find resonance fields in the supplied magnetic field intervals.
+
+        Normalize F and Gz by the resonance frequency and classify the rows using
+        the total splitting of F. Use separate interval solvers and locators for
+        looping and non-looping transitions. For looping rows, calculate the
+        analytical state energy derivative bound lambda/frequency once. The
+        screening operator receives 2*lambda*delta_B/frequency.
+        Fields are not normalized. Returned energies are restored to the input
+        frequency units. Numerical warnings are issued once after processing all
+        chunks and branches. A warning is also issued if no resonance fields are found.
+
+        :param sample: Sample providing calculate_derivative_max() in the input frequency units per field.
+        :param resonance_frequency: Positive scalar resonance frequency.
+        :param B_low: Lower magnetic field of each interval, shape [N] (broadcastable at the public interface).
+        :param B_high: Upper magnetic field of each interval, shape [N] (broadcastable at the public interface).
+        :param F: Field-independent part of the Hamiltonian, shape [N, K, K] (or broadcastable at the public interface).
+        :param Gz: Zeeman interaction coefficient along z, with the same shape as F and units of frequency per field.
+        :return: Tuple of (lower and upper transition eigenvectors), (lower and upper
+            level indexes), resonance fields, energies and full eigenvector matrices or None.
+            For S = (*batch_dims, *mesh_size, num_transitions), fields have shape S,
+            energies and transition eigenvectors have shape [*S, K], indexes have
+            shape [num_transitions], and full eigenvector matrices have shape [*S, K, K].
+        """
+        dim = F.shape[-1]
+        dims = (*self.batch_dims, *self.mesh_size)
+        F, Gz = (self._flatten(matrix, dims, (dim, dim)) for matrix in (F, Gz))
+        B_low, B_high = (self._flatten(field, dims) for field in (B_low, B_high))
+        diagnostics = _SearchDiagnostics()
+        batches = self._collect_resonance_records(sample, resonance_frequency, B_low, B_high, F, Gz, diagnostics)
+        result = self._assemble(batches, resonance_frequency, F, Gz)
+        _warn_search_diagnostics(diagnostics)
+        if B_low.numel() and result[2].shape[-1] == 0:
+            warnings.warn(
+                "No resonance fields were found in the supplied magnetic field intervals. "
+                "Check the field range, resonance frequency and spin Hamiltonian parameters.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return result
 
     @staticmethod
-    def _compute_zero_field_resonance(F: torch.tensor, resonance_frequency: torch.tensor):
+    def _compute_zero_field_resonance(F: torch.Tensor, resonance_frequency: torch.Tensor) -> torch.Tensor:
+        """Determine whether looping transitions can be excluded on one field semiaxis.
+
+        At a positive resonance B_res, the Hellmann-Feynman theorem implies
+        B_res*Delta_uv'(B_res) = frequency - (<v|F|v> - <u|F|u>)
+                               >= frequency - Delta_1N(0).
+        If Delta_1N(0) < frequency, all crossings have positive energy derivatives,
+        so at most one resonance per pair is possible on B > 0. On B < 0
+        all crossings have negative energy derivatives. Equality and near-equality are
+        assigned to the general solver. Intervals crossing zero are handled
+        separately by forward().
+
+        :param F: Field-independent part of the Hamiltonian, shape [N, K, K] (or broadcastable at the public interface).
+        :param resonance_frequency: Positive scalar resonance frequency.
+        :return: Boolean mask indicating rows that require the general solver.
         """
-        :param F: Magnetic filed free stationary Hamiltonian matrix.
+        energies = torch.linalg.eigvalsh(F)
+        span = energies[..., -1] - energies[..., 0]
+        margin = 8 * torch.finfo(energies.dtype).eps * energies.abs().amax(dim=-1).clamp_min(1)
+        return span >= resonance_frequency - margin
 
-        The shape is [..., K, K],
-        where K is spin system dimension
-        :param resonance_frequency: the resonance frequency. The shape is []
-        :return: The mask, where True if resonance function > 0, and False otherwise
+    def _search_branch(self, batches: deque[_Record], solver: BaseResonanceIntervalSolver,
+                       locator: BaseResonanceLocator, f: torch.Tensor, g: torch.Tensor,
+                       low: torch.Tensor, high: torch.Tensor, unit: torch.Tensor,
+                       native: tp.Optional[_NativeScreen], offset: tp.Union[int, torch.Tensor],
+                       selected: _OptionalTensor = None, loop: _OptionalTensor = None,
+                       derivative_max: _OptionalTensor = None,
+                       diagnostics: tp.Optional[_SearchDiagnostics] = None) -> None:
+        """Run one interval solver and its corresponding locator for the selected rows.
+
+        Local row indexes are mapped to the original flattened orientation indexes
+        before appending resonance records.
+
+        :param batches: Deque of resonance records.
+        :param solver: Interval solver for the selected branch.
+        :param locator: Resonance locator for the selected branch.
+        :param f: Normalized field-independent Hamiltonian, shape [N, K, K].
+        :param g: Normalized Zeeman coefficient, shape [N, K, K].
+        :param low: Lower magnetic field of each interval, shape [N].
+        :param high: Upper magnetic field of each interval, shape [N].
+        :param unit: Scalar normalized resonance frequency (equal to 1).
+        :param native: Optional native screening operator; None selects PyTorch.
+        :param offset: Global row offset or tensor mapping local indexes to global indexes.
+        :param selected: Optional ordered indexes selecting the rows of this branch.
+        :param loop: Optional Boolean flags indicating possible looping transitions, shape [N].
+        :param derivative_max: Optional normalized maximum state energy derivative lambda/frequency, shape [N].
+        :param diagnostics: Optional search diagnostics shared by all branches.
         """
-        eig_values = torch.linalg.eigvalsh(F)
-        res_1N = eig_values[..., -1] - eig_values[..., 0] - resonance_frequency
-        return res_1N > 0
-
-    def _assign_global_indexes(self,
-                               occurrences: list[tuple[int, torch.Tensor, torch.Tensor]]
-                               ) -> tuple[list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]], int]:
-        """'occurrences' is list of the next data:
-
-        the batch index
-        The row-batch indexes
-        The column indexes with respect to the triangular matrix of transitions
-        The keep_local. - The pairs that were saved in filter by max
-        The algorithm create global indexes
-
-        Example 1
-        row = [1 ,2, 3], col = [1, 2]
-        row = [1, 2, 3], col = [3, 4]
-        the output
-        row = [1 , 2, 3], col = [1, 2], glob_idx = [0, 1]
-        row = [1 , 2, 3], col = [3,  4], glob_idx = [2, 3]
-
-        Example 2
-        row = [1 ,2, 3], col = [1, 2]
-        row = [4, 5, 6], col = [1, 2]
-        the output
-        row = [1 , 2, 3], col = [1, 2], glob_idx = [0, 1]
-        row = [4 , 5, 6], col = [1,  2], glob_idx = [0, 1]
-
-        Example 3
-        row = [1 ,2], col = [1, 2]
-        row = [2, 3], col = [2, 3]
-        the output
-        row = [1 , 2], col = [1, 2], glob_idx = [0, 1]
-        row = [2 , 3], col = [2,  3], glob_idx = [2, 3]
-
-        Example 4
-        row = [1 ,2 , 3], col = [1, 2]
-        row = [4, 5, 6], col = [2, 3]
-        the output
-        row = [1 , 2, 3], col = [1, 2], glob_idx = [0, 1]
-        row = [4 , 5, 6], col = [2,  3], glob_idx = [1, 2]
-        """
-        col_to_slots = {}
-
-        out: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
-        max_global = -1
-
-        for (batch_idx, rows, cols) in occurrences:
-            rows_set = set(rows.tolist())
-            assigned_indices: list[int] = []
-            for c in cols.tolist():
-                slots = col_to_slots.get(int(c), [])
-                reused = False
-                for slot_idx, (gidx, used_rows) in enumerate(slots):
-                    if used_rows.isdisjoint(rows_set):
-                        assigned_indices.append(gidx)
-                        slots[slot_idx] = (gidx, used_rows.union(rows_set))
-                        reused = True
-                        break
-
-                if not reused:
-                    max_global += 1
-                    gidx = max_global
-                    assigned_indices.append(gidx)
-                    slots.append((gidx, set(rows_set)))
-                    col_to_slots[int(c)] = slots
-
-            global_idx_tensor = torch.tensor(assigned_indices, dtype=torch.long)
-            out.append((batch_idx, rows, cols, global_idx_tensor))
-        return out, max_global + 1
-
-    def _first_pass(self, batches):
-        cached_batches = []
-        occurences = []
-        for bi, batch in enumerate(batches):
-            (vectors_u, vectors_v), (valid_lvl_down, valid_lvl_up),\
-                Bres, mask_triu, row_indexes, resonance_energies, vector_full_system = batch
-
-            col_idx = torch.nonzero(mask_triu, as_tuple=False).squeeze(-1)
-
-            if row_indexes.numel() > 0 and col_idx.numel() > 0:
-                cached_batches.append((
-                    (vectors_u, vectors_v),
-                    (valid_lvl_down, valid_lvl_up),
-                    Bres, row_indexes, resonance_energies, vector_full_system
-                ))
-                occurences.append((bi, row_indexes, col_idx))
-        return cached_batches, occurences
+        if selected is not None:
+            f, g, low, high = (x.index_select(0, selected) for x in (f, g, low, high))
+            if loop is not None:
+                loop, derivative_max = loop[selected], derivative_max[selected]
+            offset = selected + offset
+        for before, after, rows, finished in solver.iter_intervals(
+                f, g, low, high, unit, loop, derivative_max, diagnostics):
+            batches.extend(locator.iter_records(before, after, rows, finished, f, g,
+                                               self.eigen_finder, loop, derivative_max, offset, unit, native))
 
     @staticmethod
-    def _resolve_chunk_size(chunk_size: tp.Optional[tp.Union[int, str]], spin_system_dim: int) -> tp.Optional[int]:
-        """Convert the chunk_size argument to the number of Hamiltonians per chunk.
+    def _flatten(tensor: torch.Tensor, dims: tp.Sequence[int], tail: tp.Sequence[int] = ()) -> torch.Tensor:
+        """Broadcast and flatten batch and orientation dimensions, preserving trailing dimensions.
 
-        :param chunk_size: None, "auto" or a positive integer
-        :param spin_system_dim: The dimension of the spin system
-        :return: None (all Hamiltonians in one chunk) or the number of Hamiltonians per chunk
+        :param tensor: Input tensor.
+        :param dims: Batch and orientation dimensions.
+        :param tail: Trailing dimensions to preserve.
+        :return: Calculated tensor with flattened batch and orientation dimensions.
         """
-        if chunk_size is None:
-            return None
-        if isinstance(chunk_size, str):
-            if chunk_size.lower() != "auto":
-                raise ValueError(f"chunk_size must be None, 'auto' or a positive integer, got {chunk_size!r}")
-            return max(64, 65536 // int(spin_system_dim) ** 2)
-        chunk_size = int(chunk_size)
-        if chunk_size < 1:
-            raise ValueError(f"chunk_size must be a positive integer, got {chunk_size}")
-        return chunk_size
-
-    @staticmethod
-    def _slice_rows(tensor: tp.Optional[torch.Tensor], start: int, stop: int, num_rows: int):
-        """Select the rows start:stop of a per-row tensor.
-
-        :param tensor: Tensor whose first dimension enumerates the rows, a tensor with one row, or None
-        :param start: First row
-        :param stop: Last row (exclusive)
-        :param num_rows: Total number of rows
-        :return: The selected rows. Tensors with one row and None are returned unchanged.
-        """
-        if tensor is None or tensor.dim() == 0 or tensor.shape[0] != num_rows:
-            return tensor
-        return tensor[start:stop]
-
-    @staticmethod
-    def _shift_row_indexes(batch: tuple, shift: int) -> tuple:
-        """Convert the row indexes of a locator batch from the chunk numbering to the global numbering.
-
-        :param batch: Locator output: ((vectors_u, vectors_v), (lvl_down, lvl_up), Bres, mask_triu,
-            row_indexes, resonance_energies, vector_full_system)
-        :param shift: Index of the first row of the chunk
-        :return: The batch with row_indexes + shift
-        """
-        if shift == 0:
-            return batch
-        return (*batch[:4], batch[4] + shift, *batch[5:])
-
-    def _order_resonances_by_field(self, res_fields: torch.Tensor, vectors_u: torch.Tensor, vectors_v: torch.Tensor,
-                                   resonance_energies: torch.Tensor, full_eigen_vectors: tp.Optional[torch.Tensor],
-                                   valid_lvl_down: torch.Tensor, valid_lvl_up: torch.Tensor):
-        """Order the resonances of the same pair of levels by the resonance field.
-
-        A pair of levels can have several resonances in the field range. They occupy several columns with the same
-        (lvl_down, lvl_up). In every row (orientation) these columns are sorted by the resonance field in the
-        ascending order, absent resonances (NaN) are placed last. Hence the k-th column of the pair contains the
-        k-th resonance for all orientations, which is required for the integration over the mesh.
-
-        :param res_fields: Resonance fields. The shape is [rows, M], where M is the number of columns
-        :param vectors_u: Eigen vectors of the low levels. The shape is [rows, M, K]
-        :param vectors_v: Eigen vectors of the high levels. The shape is [rows, M, K]
-        :param resonance_energies: Energies of levels at the resonance fields. The shape is [rows, M, K]
-        :param full_eigen_vectors: Eigen vectors of all levels with the shape [rows, M, K, K] or None
-        :param valid_lvl_down: Indexes of the low levels of the columns. The shape is [M]
-        :param valid_lvl_up: Indexes of the high levels of the columns. The shape is [M]
-        :return: res_fields, vectors_u, vectors_v, resonance_energies, full_eigen_vectors with the reordered columns
-        """
-        num_columns = res_fields.shape[-1]
-        if num_columns < 2:
-            return res_fields, vectors_u, vectors_v, resonance_energies, full_eigen_vectors
-        pair_id = valid_lvl_down * self.spin_system_dim + valid_lvl_up
-        _, inverse, counts = torch.unique(pair_id, return_inverse=True, return_counts=True)
-        repeated = torch.nonzero(counts > 1).flatten()
-        if repeated.numel() == 0:
-            return res_fields, vectors_u, vectors_v, resonance_energies, full_eigen_vectors
-
-        order = torch.arange(num_columns, device=res_fields.device).expand(res_fields.shape[0], -1).clone()
-        for group in repeated.tolist():
-            cols = torch.nonzero(inverse == group).flatten()
-            fields = res_fields.index_select(1, cols)
-            key = torch.where(torch.isnan(fields), torch.full_like(fields, float("inf")), fields)
-            order[:, cols] = cols[torch.argsort(key, dim=-1)]
-
-        K = self.spin_system_dim
-        res_fields = torch.gather(res_fields, 1, order)
-        index_vec = order.unsqueeze(-1).expand(-1, -1, K)
-        vectors_u = torch.gather(vectors_u, 1, index_vec)
-        vectors_v = torch.gather(vectors_v, 1, index_vec)
-        resonance_energies = torch.gather(resonance_energies, 1, index_vec)
-        if full_eigen_vectors is not None:
-            full_eigen_vectors = torch.gather(full_eigen_vectors, 1, order[..., None, None].expand(-1, -1, K, K))
-        return res_fields, vectors_u, vectors_v, resonance_energies, full_eigen_vectors
-
-    def _combine_resonance_data(self,
-                                dtype: torch.dtype,
-                                device: torch.device,
-                                batches: list[
-                               tuple[
-                                    tuple[torch.Tensor, torch.Tensor],
-                                    tuple[torch.Tensor, torch.Tensor],
-                                    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-                                    tp.Union[torch.Tensor, None],
-                               ]], resonance_frequency: torch.Tensor) -> tuple[
-        tuple[torch.Tensor, torch.Tensor],
-        tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor, tp.Union[torch.Tensor, None]
-    ]:
-        """
-        :param batches: list of next data:
-
-        - tuple of eigen vectors for resonance energy levels of low and high levels
-        - tuple of valid indexes of levels between which transition occurs
-        - magnetic field of transitions
-        - mask_trans - Boolean transition mask [batch_size, num valid transitions]. It is True if transition occurs
-        - mask_triu - Boolean triangular mask [total number of all possible transitions].
-        It is True if there is at least one element in batch for which transition between energy levels occurs.
-        num valid transitions = sum(mask_triu)
-        - indexes: Boolean mask of correct elements in batch
-        - resonance energies
-        - vector_full_system | None. The eigen vectors for all energy levels
-        :return:
-        torch.Tensor, torch.Tensor
-        """
-
-        config_dims = (*self.batch_dims, *self.mesh_size)
-        total_batch_size = torch.prod(torch.tensor(config_dims)).item()
-
-        batches, occurrences = self._first_pass(batches)
-        occurrences, max_columns = self._assign_global_indexes(occurrences)
-
-        if dtype is torch.float32:
-            complex_dtype = torch.complex64
-        else:
-            complex_dtype = torch.complex128
-
-        vectors_u = torch.zeros((total_batch_size, max_columns, self.spin_system_dim), dtype=complex_dtype,
-                                device=device)
-        vectors_v = torch.zeros((total_batch_size, max_columns, self.spin_system_dim), dtype=complex_dtype,
-                                device=device)
-        #resonance_energies = torch.zeros((total_batch_size, max_columns, self.spin_system_dim), dtype=dtype,
-        #                                 device=device)
-        resonance_energies = torch.full(
-            (total_batch_size, max_columns, self.spin_system_dim), float("nan"),  dtype=dtype, device=device)
-
-
-        valid_lvl_down = torch.zeros(max_columns, dtype=torch.long, device=device)
-        valid_lvl_up = torch.zeros(max_columns, dtype=torch.long, device=device)
-        res_fields = torch.full((total_batch_size, max_columns), float("nan"),  dtype=dtype, device=device)
-        #res_fields = torch.zeros((total_batch_size, max_columns), dtype=dtype, device=device)
-
-        if self.output_full_eigenvector:
-            full_eigen_vectors = torch.zeros((total_batch_size, max_columns,
-                                              self.spin_system_dim, self.spin_system_dim),
-                                              dtype=complex_dtype, device=device)
-        else:
-            full_eigen_vectors = None
-
-        for bi, rows_batch_idx, col_batch_idx, col_base_idx in occurrences:
-            (vectors_u_batch, vectors_v_batch), (valid_lvl_down_batch, valid_lvl_up_batch),\
-                resonance_field_batch, row_indexes, resonance_energies_batch, eigen_vectors_batched = batches[bi]
-
-            if row_indexes.numel() > 0 and col_base_idx.numel() > 0:
-                vectors_u[row_indexes[:, None], col_base_idx, :] = vectors_u_batch
-                vectors_v[row_indexes[:, None], col_base_idx, :] = vectors_v_batch
-
-                valid_lvl_down[col_base_idx] = valid_lvl_down_batch
-                valid_lvl_up[col_base_idx] = valid_lvl_up_batch
-
-                resonance_energies[row_indexes[:, None], col_base_idx, :] = resonance_energies_batch
-
-                res_fields[row_indexes[:, None], col_base_idx] = resonance_field_batch
-                if self.output_full_eigenvector:
-                    full_eigen_vectors[row_indexes[:, None], col_base_idx, :, :] = eigen_vectors_batched
-
-        res_fields, vectors_u, vectors_v, resonance_energies, full_eigen_vectors = self._order_resonances_by_field(
-            res_fields, vectors_u, vectors_v, resonance_energies, full_eigen_vectors, valid_lvl_down, valid_lvl_up)
-
-        vectors_u = vectors_u.view(*config_dims, max_columns, self.spin_system_dim)
-        vectors_v = vectors_v.view(*config_dims, max_columns, self.spin_system_dim)
-        resonance_energies = resonance_energies.view(*config_dims, max_columns, self.spin_system_dim)
-        res_fields = res_fields.view(*config_dims, max_columns)
-
-        if self.output_full_eigenvector:
-            full_eigen_vectors = full_eigen_vectors.view(*config_dims, max_columns,
-                                                         self.spin_system_dim, self.spin_system_dim)
-
-        return (vectors_u, vectors_v), (valid_lvl_down, valid_lvl_up),\
-            res_fields, resonance_energies * resonance_frequency, full_eigen_vectors
-
-    def forward(self, sample: spin_model.BaseSample,
-                 resonance_frequency: torch.Tensor,
-                 B_low: torch.Tensor, B_high: torch.Tensor, F: torch.Tensor, Gz: torch.Tensor) ->\
-            tuple[
-            tuple[torch.Tensor, torch.Tensor],
-            tuple[torch.Tensor, torch.Tensor],
-            torch.Tensor, torch.Tensor, tp.Union[torch.Tensor, None]]:
-        """
-        :param sample: The sample for which the resonance parameters need to be found.
-
-        :param resonance_frequency: the resonance frequency. The shape is []
-        :param B_low: low limit of magnetic field intervals. The shape is [batch_dim]
-        :param B_high: high limit of magnetic field intervals. The shape is [batch_dim]
-        :param F: The magnetic free part of Hamiltonian
-        :param Gz: z-part of Zeeman magnetic field term B * Gz
-        :return: list of next data:
-        - tuple of the eigen vectors of high transition states and of low transition states and Vi and Vj where i>j
-        is EPR transition
-        - tuple of valid indexes of levels between which transition occurs
-        - magnetic field of transitions
-        - resonance energies
-        - vector_full_system | None. The eigen vectors for all energy levels
-        """
-        B_low = torch.clip(B_low, min=1e-7)
-
-        interval_solver, locator, args = self._solver_fabric(sample, F, resonance_frequency)
-
-        F_flat = F.flatten(0, -3) / resonance_frequency
-        Gz_flat = Gz.flatten(0, -3) / resonance_frequency
-        B_low_flat = B_low.flatten(0, -1)
-        B_high_flat = B_high.flatten(0, -1)
-        unit_frequency = resonance_frequency / resonance_frequency
-        num_rows = F_flat.shape[0]
-        chunk_size = num_rows if self.chunk_size is None else self.chunk_size
-
-        batches = []
-        for start in range(0, num_rows, chunk_size):
-            stop = min(start + chunk_size, num_rows)
-            chunk_args = tuple(self._slice_rows(arg, start, stop, num_rows) for arg in args)
-            chunk_batches = interval_solver(
-                F_flat[start:stop], self._slice_rows(Gz_flat, start, stop, num_rows),
-                self._slice_rows(B_low_flat, start, stop, num_rows),
-                self._slice_rows(B_high_flat, start, stop, num_rows),
-                unit_frequency, *chunk_args)
-            chunk_batches = locator(chunk_batches, unit_frequency, *chunk_args)
-            batches.extend(self._shift_row_indexes(batch, start) for batch in chunk_batches)
-        out = self._combine_resonance_data(dtype=resonance_frequency.dtype,
-                                           device=Gz.device, batches=batches, resonance_frequency=resonance_frequency)
-
-        return out
+        rows = math.prod(dims)
+        if tensor.numel() == rows * math.prod(tail):
+            return tensor.reshape(rows, *tail)
+        if tensor.numel() == math.prod(tail):
+            return tensor.reshape(1, *tail).expand(rows, *tail)
+        return tensor.expand(*dims, *tail).reshape(rows, *tail)

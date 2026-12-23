@@ -2027,8 +2027,8 @@ class Liouvilleator:
         i_grid, j_grid = torch.meshgrid(i_indices, j_indices, indexing="ij")
 
         offdiag_mask = i_grid != j_grid
-        i_offdiag = i_grid[offdiag_mask]  # destination states
-        j_offdiag = j_grid[offdiag_mask]  # source states
+        i_offdiag = i_grid[offdiag_mask]
+        j_offdiag = j_grid[offdiag_mask]
 
         row_idx = j_offdiag * n + j_offdiag
         col_idx = i_offdiag * n + i_offdiag

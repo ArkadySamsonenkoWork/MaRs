@@ -53,7 +53,7 @@ For resonance-based spectra, MaRs provides several intensity calculator implemen
 
 
 **BaseDirectIntensityCalculator**
-   Base interface for fixed-field calculations with :class:`mars.spectra_manager.spectra_manager_direct.BaseDirectSpectra`. Operates on the complete eigensystem or density matrix rather than individual transition pairs. Supports RWA or propagator-based population evolution.
+   Base interface for fixed-field calculations with :class:`mars.spectra_manager.spectra_manager_direct.DirectDensityTimeSpectra`. Operates on the complete eigensystem or density matrix rather than individual transition pairs. Supports RWA or propagator-based population evolution.
    Reference: :class:`mars.spectra_manager.spectra_manager_direct.BaseDirectIntensityCalculator`
 
 Computational Workflow

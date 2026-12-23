@@ -68,5 +68,33 @@ from .relaxation_channels.redfield import RedfieldRelaxationChannel
 from .relaxation_channels.lindblad import LindbladRelaxationChannel
 from .relaxation_channels.base_couling_channels import CouplingChannelManager
 
-from .tr_utils import EvolutionPopulationSolver, EvolutionPropagatorSolver, EvolutionRWASolver
-from . import matrix_generators, tr_utils, transform, choi_transforms, check_transforms
+from .tr_utils import (
+    EvolutionPopulationSolver,
+    EvolutionPropagatorSolver,
+    EvolutionRWASolver,
+    relaxation_map,
+)
+from .choi_transforms import (
+    superoperator_to_choi,
+    choi_to_superoperator,
+    maximally_entangled_vector,
+    choi_state,
+    project_choi_on_complement,
+    choi_hermiticity_deviation,
+    choi_eigenvalues,
+    map_complete_positivity_margin,
+    generator_complete_positivity_margin,
+    choi_partial_trace_system,
+)
+from .relaxation_diagnostics import (
+    evaluate_generator_properties,
+    evaluate_map_properties,
+    evaluate_relaxation_properties,
+    is_completely_positive_map,
+    is_completely_positive_generator,
+    is_hermiticity_preserving,
+    extract_trace_rate_matrix,
+    map_trace_preservation_deviation,
+    generator_trace_preservation_deviation,
+)
+from . import matrix_generators, tr_utils, transform, choi_transforms, relaxation_diagnostics

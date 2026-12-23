@@ -78,7 +78,7 @@ class GraphSpinSystem:
                 interaction_node_id = num_particles + current_interaction_idx
                 current_interaction_idx += 1
 
-                if idx_1 == idx_2:
+                if idx_1 + idx_1_shift == idx_2 + idx_2_shift:
                     source.append(interaction_node_id)
                     destination.append(idx_1 + idx_1_shift)
                 else:
@@ -243,7 +243,6 @@ class GraphSpinSystem:
                 torch.tensor(g_values, device=device, dtype=dtype)
                 .unsqueeze(-1)
                 .expand(-1, 3)
-                .view(1, num_nuc, 3)
                 .expand(*batch_shape, num_nuc, 3)
             )
             nuc_ang = torch.zeros((*batch_shape, num_nuc, 3), device=device, dtype=dtype)
@@ -281,8 +280,11 @@ class GraphSpinSystem:
             components_list.append(inter.nuclear_coupling_components)
             angles_list.append(inter.nuclear_coupling_orientations)
             for i, (n1, n2) in enumerate(meta.nucleus_nucleus_pairs):
-                source.extend([current_node + i] * 2)
-                destination.extend([n1 + num_el, n2 + num_el])
+                source.append(current_node + i)
+                destination.append(n1 + num_el)
+                if n1 != n2:
+                    source.append(current_node + i)
+                    destination.append(n2 + num_el)
             current_node += n_nn
 
         components = torch.concat(components_list, dim=-2)
@@ -295,9 +297,8 @@ class GraphSpinSystem:
                            [cls.INTRA_TYPE] * (current_node - num_el - num_nuc))
 
         expand_shape = (*batch_shape, len(spins_list))
-        spins = torch.tensor(spins_list, device=device, dtype=dtype).unsqueeze(0).expand(*expand_shape)
-        node_types = torch.tensor(node_types_list, device=device, dtype=torch.long).unsqueeze(0).expand(*expand_shape)
-
+        spins = torch.tensor(spins_list, device=device, dtype=dtype).expand(*expand_shape)
+        node_types = torch.tensor(node_types_list, device=device, dtype=torch.long).expand(*expand_shape)
         nucleus_labels = meta.nucleus_labels if meta.nucleus_labels else None
 
         return cls(source=source_tensor, destination=destination_tensor, components=components,
@@ -360,6 +361,11 @@ class GraphSpinSystem:
                 hfc_c.append(comp_slice)
                 hfc_a.append(ang_slice)
                 hfc_p.append((el_to_rel[e_abs], nuc_to_rel[n_abs]))
+
+            elif len(dests) == 1 and dest_types[0] == self.NUCLEI_TYPE:
+                nn_c.append(comp_slice)
+                nn_a.append(ang_slice)
+                nn_p.append((nuc_to_rel[dests[0]], nuc_to_rel[dests[0]]))
 
             elif len(dests) == 2 and all(t == self.NUCLEI_TYPE for t in dest_types):
                 nn_c.append(comp_slice)

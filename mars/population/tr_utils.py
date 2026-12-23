@@ -909,3 +909,48 @@ class EvolutionPropagatorSolver(EvolutionSolver):
     @staticmethod
     def exponential_solver(*args, **kwargs):
         raise NotImplementedError
+
+
+def relaxation_map(
+    relaxation_superoperator: torch.Tensor,
+    time: tp.Union[float, torch.Tensor],
+) -> torch.Tensor:
+    """Construct the finite-time evolution map of a constant relaxation generator.
+
+    The relaxation superoperator R describes the differential equation
+    ``d vec(rho)/dt = R @ vec(rho)``. MaRs uses row-major vectorization:
+    ``vec(rho)[i*N+j] = rho[i,j]``. For constant R, the exact solution is
+    ``vec(rho(t)) = Phi_t @ vec(rho(0))``, with ``Phi_t = exp(t*R)``.
+
+    Steps:
+        1. Convert the elapsed time to a tensor on the generator's device.
+        2. Multiply the generator by each requested time in seconds.
+        3. Apply the batched matrix exponential to obtain Phi_t.
+
+    The result is a finite-time map, not the generator. The Hamiltonian
+    contribution is present only if included in the supplied superoperator.
+    An external-loss term may make the map trace-decreasing while remaining
+    completely positive. For a generator-level complete-positivity test,
+    use ``relaxation_diagnostics.is_completely_positive_generator(R)``.
+
+    :param relaxation_superoperator: Constant generator R in s^(-1), shape
+        ``[..., N^2, N^2]``, acting on a system with N energy levels.
+    :param time: Nonnegative elapsed time in seconds, either a scalar or
+        a one-dimensional tensor with shape ``[T]``.
+    :return: Finite-time map Phi_t, with shape ``[..., N^2, N^2]`` for
+        scalar time or ``[T, ..., N^2, N^2]`` for T time points.
+
+    Example:
+        >>> generator = torch.zeros((4, 4), dtype=torch.float64)
+        >>> torch.allclose(relaxation_map(generator, 1e-6), torch.eye(4, dtype=generator.dtype))
+        True
+    """
+    times = torch.as_tensor(
+        time,
+        dtype=relaxation_superoperator.real.dtype,
+        device=relaxation_superoperator.device,
+    )
+    if times.ndim == 0:
+        return torch.linalg.matrix_exp(relaxation_superoperator * times)
+    scaled = times.reshape((-1,) + (1,) * relaxation_superoperator.ndim)
+    return torch.linalg.matrix_exp(scaled * relaxation_superoperator.unsqueeze(0))

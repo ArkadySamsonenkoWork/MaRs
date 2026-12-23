@@ -133,7 +133,7 @@ populator must still satisfy its rotating-frame symmetry requirements.
 See :ref:`hamiltonian-secularization` for the Hamiltonian selection mechanism.
 
 For evaluation at supplied field points without resonance-line searching,
-:class:`mars.spectra_manager.spectra_manager_direct.BaseDirectSpectra` also
+:class:`mars.spectra_manager.spectra_manager_direct.DirectDensityTimeSpectra` also
 supports ``populator="rwa"``. Its ``hamiltonian_mode`` independently selects
 the static Hamiltonian terms; the RWA requirements remain the same
 (see :ref:`direct-spectra`).

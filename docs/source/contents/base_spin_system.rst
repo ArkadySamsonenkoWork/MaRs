@@ -58,37 +58,6 @@ Model a nitroxide radical with isotropic hyperfine interaction with 14N nucleus 
 
 The resulting system has dimension :math:`(2S+1)(2I+1) = 6`
 
-Hamiltonian Secularization in Spectrum Calculations
---------------------------------------------------
-
-``SpinSystem`` defines the spins, interaction tensors, and spin operators. To
-select a secular Hamiltonian for a spectrum calculation, wrap the spin system
-in a ``SolidSample`` and set ``hamiltonian_mode="secular"`` on the spectrum
-object:
-
-.. code-block:: python
-
-   from mars import spin_model
-   from mars.spectra_manager import StationarySpectra
-
-   sample = spin_model.SolidSample(base_spin_system=system)
-   spectra = StationarySpectra(
-       freq=9.8e9,
-       sample=sample,
-       hamiltonian_mode="secular",
-   )
-
-The Hamiltonian terms are obtained through
-``sample.get_hamiltonian_terms_secular()`` before resonance finding.
-With ``hamiltonian_mode="direct"``, they are obtained through
-``sample.get_hamiltonian_terms()``. The approximation is selected at this stage
-of the spectrum calculation; constructing a ``SpinSystem`` or retrieving its
-spin-projection operators does not select the spectrum's Hamiltonian mode.
-The secularized static terms commute with the total electron-and-nuclear
-spin projection, not necessarily with the full Zeeman operator :math:`G_Z`.
-See :ref:`hamiltonian-secularization` for the returned terms and their use in
-the simulation pipeline.
-
 Useful Features
 ---------------
 

@@ -1,0 +1,44 @@
+[simulation]
+frequency_hz = 9.5e9
+temperature_k = 293.0
+harmonic = 1
+recompute_spin_parameters = true
+cpu_threads = 1
+
+[reference]
+output_dir = "reference_spectra/reference_v1"
+mesh_size = 80
+interpolate = false
+field_points = 4097
+device = "cpu"
+
+[benchmark]
+result_dir = "benchmarking_result"
+mesh_sizes = [20, 40, 60, 80]
+interpolate = false
+device = "cpu"
+dtype = "float64"
+n_warmup = 2
+n_iterations = 5
+
+[reference_solver]
+res_field_r_tol = 1e-7
+intensity_threshold = 1e-4
+res_field_chunk_size = "auto"
+integration_computation_method = "mean"
+
+[benchmark_solver]
+res_field_r_tol = 1e-5
+intensity_threshold = 1e-4
+res_field_chunk_size = "auto"
+integration_computation_method = "mean"
+
+[[broadening_variants]]
+
+[[broadening_variants]]
+gauss = 0.0005
+lorentz = 0.0005
+
+[[broadening_variants]]
+gauss = 0.0025
+lorentz = 0.00025

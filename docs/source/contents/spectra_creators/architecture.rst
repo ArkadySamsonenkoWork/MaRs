@@ -14,7 +14,7 @@ Each stage is replaceable via dependency injection (e.g., custom `intensity_calc
 Direct Calculations
 -------------------
 
-The :class:`mars.spectra_manager.spectra_manager_direct.BaseDirectSpectra` branch diagonalizes the selected Hamiltonian at supplied field points, computes populations or density-matrix evolution through its intensity calculator, and averages the resulting signal over orientations. It bypasses resonance-line searching and spectral-line integration; broadening parameters are skipped. See :ref:`direct-spectra`.
+:class:`mars.spectra_manager.spectra_manager_direct.DirectDensityTimeSpectra` diagonalizes the selected Hamiltonian at supplied field points, computes the evolution of the density matrix through its intensity calculator, and averages the resulting signal over orientations. It bypasses resonance-line searching and spectral-line integration; broadening parameters are skipped. See :ref:`direct-spectra`.
 
 Performance Notes
 -----------------
@@ -27,6 +27,6 @@ Extensibility
 
 To implement a new creator:
 
-- Subclass :class:`mars.spectra_manager.spectra_manager.BaseResSpectra` for resonance-line calculations, or :class:`mars.spectra_manager.spectra_manager_direct.BaseDirectSpectra` for direct fixed-field calculations
+- Subclass :class:`mars.spectra_manager.spectra_manager.BaseResSpectra` for resonance-line calculations. For direct calculations at fixed fields, see the class hierarchy in :ref:`direct-spectra`.
 - Override `_init_spectra_processor` to select integration strategy
 - Optionally override `_postcompute_batch_data` for custom dynamics

@@ -48,8 +48,8 @@ def _aggregate_optional_tensors(
     if any(t is None for t in tensors):
         raise ValueError("All tensors must have the same None/non-None status for aggregation.")
     actual_dim = _resolve_batch_dim(
-                dim, tensors[0], protected_tail_dims
-            )
+        dim, tensors[0], protected_tail_dims, allow_end=(op is torch.stack)
+    )
     return op(tensors, dim=actual_dim, **kwargs)
 
 
@@ -76,6 +76,13 @@ def _transform_optional_tensor(
     if tensor is None:
         return None
 
+    batch_ndim = tensor.ndim - protected_tail_dims
+    if protected_tail_dims < 0 or batch_ndim < 0:
+        raise ValueError("Invalid protected_tail_dims for tensor rank")
+
+    batch_shape = tensor.shape[:batch_ndim]
+    tail_shape = tensor.shape[batch_ndim:]
+
     shifted_kwargs = {}
     for k, v in kwargs.items():
         if k in ("dim", "start_dim", "end_dim", "dim0", "dim1") and isinstance(v, int):
@@ -83,15 +90,25 @@ def _transform_optional_tensor(
                 v, tensor, protected_tail_dims, allow_end=allow_end
             )
         elif k == "sizes":
-            tail_shape = tensor.shape[-protected_tail_dims:] if protected_tail_dims > 0 else ()
-            full_shape = tuple(v) + tail_shape
-            shifted_kwargs[k] = full_shape
+            shifted_kwargs[k] = tuple(v) + tuple(tail_shape)
+        elif k == "repeats":
+            shifted_kwargs[k] = tuple(v) + (1,) * protected_tail_dims
+        elif k == "mask":
+            if v.shape != batch_shape:
+                raise ValueError(
+                    f"Mask shape {tuple(v.shape)} must match batch shape {tuple(batch_shape)}"
+                )
+            shifted_kwargs[k] = v
         else:
             shifted_kwargs[k] = v
+
     if "dim" not in shifted_kwargs and dim is not None:
         shifted_kwargs["dim"] = _resolve_batch_dim(
             dim, tensor, protected_tail_dims, allow_end=allow_end
         )
+    elif op is torch.squeeze and dim is None:
+        shifted_kwargs["dim"] = tuple(range(batch_ndim))
+
     return op(tensor, **shifted_kwargs)
 
 
@@ -286,16 +303,16 @@ def aggregate_serialized_spin_system(
 
     Note: `protected_tail_dims` is set to 2 for interactions and strains.
     """
-    protected_tail_dims: int = 2
-
     metadata = aggregate_spin_system_meta_data([s.metadata for s in instances], op=op, dim=dim, **kwargs)
     interactions = aggregate_spin_system_interactions([s.interactions for s in instances], op=op, dim=dim,
-                                                      protected_tail_dims=protected_tail_dims, **kwargs)
+                                                      **kwargs)
     strains = [s.strain for s in instances]
     if all(s is None for s in strains):
         strain = None
+    elif any(s is None for s in strains):
+        raise ValueError("Cannot aggregate mixed absent and present strain containers")
     else:
-        strain = aggregate_spin_system_strains(strains, op=op, dim=dim, protected_tail_dims=protected_tail_dims, **kwargs)
+        strain = aggregate_spin_system_strains(strains, op=op, dim=dim, **kwargs)
 
     return serialization.SerializedSpinSystem(metadata=metadata, interactions=interactions, strain=strain)
 
@@ -490,8 +507,18 @@ def aggregate_graph_spin_system(
 
     Note: 'source' and 'destination' are copied from the first instance. `protected_tail_dims` is 2 for node features.
     """
-    source = instances[0].source
-    destination = instances[0].destination
+    if not instances:
+        raise ValueError("Cannot aggregate an empty list of GraphSpinSystem")
+
+    first = instances[0]
+    source = first.source
+    destination = first.destination
+
+    for instance in instances[1:]:
+        if not torch.equal(instance.source, source) or not torch.equal(instance.destination, destination):
+            raise ValueError("All graphs must have the same edge indices")
+        if instance.nucleus_labels != first.nucleus_labels:
+            raise ValueError("All graphs must have the same nucleus_labels")
 
     def _agg(field_name: str, protected_tail_dims: int):
         return _aggregate_optional_tensors([getattr(s, field_name) for s in instances], op, dim=dim,
@@ -504,6 +531,7 @@ def aggregate_graph_spin_system(
         angles=_agg("angles", 2),
         spins=_agg("spins", 1),
         node_types=_agg("node_types", 1),
+        nucleus_labels=first.nucleus_labels,
     )
 
 
@@ -535,6 +563,7 @@ def transform_graph_spin_system(
         angles=_trans("angles", 2),
         spins=_trans("spins", 1),
         node_types=_trans("node_types", 1),
+        nucleus_labels=instance.nucleus_labels,
     )
 
 
@@ -677,7 +706,7 @@ def aggregate_time_parameters(
     :param kwargs: Additional arguments passed to `op`.
     :return: A new aggregated TimeParameters instance.
 
-    Note: `protected_tail_dims` is 1 for 'min_time' and 'max_time'.
+    Note: `protected_tail_dims` is 0 for 'min_time' and 'max_time'.
     """
     if not instances:
         raise ValueError("Cannot aggregate an empty list of TimeParameters")
@@ -687,10 +716,10 @@ def aggregate_time_parameters(
         raise ValueError("All TimeParameters must have the same 'num_points' when aggregating.")
 
     min_time = _aggregate_optional_tensors(
-        [p.min_time for p in instances], op, dim=dim, protected_tail_dims=1, **kwargs
+        [p.min_time for p in instances], op, dim=dim, protected_tail_dims=0, **kwargs
     )
     max_time = _aggregate_optional_tensors(
-        [p.max_time for p in instances], op, dim=dim, protected_tail_dims=1, **kwargs
+        [p.max_time for p in instances], op, dim=dim, protected_tail_dims=0, **kwargs
     )
 
     return serialization.TimeParameters(
@@ -714,13 +743,13 @@ def transform_time_parameters(
     :param kwargs: Additional arguments passed to `op`.
     :return: A new transformed TimeParameters instance.
 
-    Note: `protected_tail_dims` is 1 for 'min_time' and 'max_time'.
+    Note: `protected_tail_dims` is 0 for 'min_time' and 'max_time'.
     """
     min_time = _transform_optional_tensor(
-        instance.min_time, op, dim=dim, protected_tail_dims=1, **kwargs
+        instance.min_time, op, dim=dim, protected_tail_dims=0, **kwargs
     )
     max_time = _transform_optional_tensor(
-        instance.max_time, op, dim=dim, protected_tail_dims=1, **kwargs
+        instance.max_time, op, dim=dim, protected_tail_dims=0, **kwargs
     )
 
     return serialization.TimeParameters(
@@ -753,6 +782,11 @@ def aggregate_experimental_parameters(
     if any(n != num_points_list[0] for n in num_points_list):
         raise ValueError("All ExperimentalParameters must have the same 'num_points' when aggregating.")
 
+    for name in ("sweep_type", "harmonic"):
+        reference = getattr(instances[0], name)
+        if any(getattr(p, name) != reference for p in instances[1:]):
+            raise ValueError(f"All ExperimentalParameters must have the same {name}")
+
     min_pos = _aggregate_optional_tensors(
         [p.min_pos for p in instances], op, dim=dim, protected_tail_dims=0, **kwargs
     )
@@ -781,7 +815,9 @@ def aggregate_experimental_parameters(
         num_points=num_points_list[0],
         resonance_parameter=resonance_parameter,
         time_params=time_params,
-        position_shift=position_shift
+        position_shift=position_shift,
+        sweep_type=instances[0].sweep_type,
+        harmonic=instances[0].harmonic,
     )
 
 
@@ -823,7 +859,9 @@ def transform_experimental_parameters(
         num_points=instance.num_points,
         resonance_parameter=resonance_parameter,
         time_params=time_params,
-        position_shift=position_shift
+        position_shift=position_shift,
+        sweep_type=instance.sweep_type,
+        harmonic=instance.harmonic,
     )
 
 

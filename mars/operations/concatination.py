@@ -108,4 +108,4 @@ def concat(
             "For 'direct_sum', convert to live MARS objects first."
         )
 
-    return operations_interface.concat(mars_items, mode=mode, dim=-1)
+    return operations_interface.concat(mars_items, mode=mode, dim=dim)

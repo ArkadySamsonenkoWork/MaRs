@@ -4,7 +4,7 @@ project = 'MaRs'
 copyright = '2026, Arkady Samsonenko, Ivan Kurganskii'
 author = 'Arkady Samsonenko, Ivan Kurganskii'
 release = '2026.11.20'
-version = '0.0.6.post7'
+version = '0.0.6.post8'
 
 # -- General configuration ---------------------------------------------------
 

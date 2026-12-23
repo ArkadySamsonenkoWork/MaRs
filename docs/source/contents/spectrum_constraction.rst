@@ -9,7 +9,8 @@ EPR Spectrum Construction
    :align: center
 
 
-Resonance-based EPR spectrum construction in MaRs follows the steps below. For direct calculations, :class:`mars.spectra_manager.spectra_manager_direct.BaseDirectSpectra` evaluates the selected Hamiltonian at supplied magnetic field points and averages the computed signal over orientations, bypassing resonance-line searching, stick-spectrum assembly, and line broadening (see :ref:`direct-spectra`).
+Resonance-based EPR spectrum construction in MaRs follows the steps below.
+For direct calculations, :class:`mars.spectra_manager.spectra_manager_direct.DirectDensityTimeSpectra` evaluates the selected Hamiltonian at supplied magnetic field points and averages the computed signal over orientations, bypassing resonance-line searching (see :ref:`direct-spectra`).
 
 1. **Define spin particles**  
    The spin system consists of particles: electrons and nuclei - each specified by its spin quantum number and intrinsic magnetic parameters.
@@ -73,7 +74,6 @@ Resonance-based EPR spectrum construction in MaRs follows the steps below. For d
            using :math:`\hat S_X^{\mathrm{tot}},\hat S_Y^{\mathrm{tot}}`, respectively.
            Their secular forms commute with those corresponding components.
 
-        This does not generally imply :math:`[\hat F_{\mathrm{sec}},\hat G_{Z,\mathrm{sec}}]=0`.
         Secularization is used by default in
         :class:`mars.spectra_manager.DensityTimeSpectra` for time-resolved EPR.
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-
 from abc import ABC, abstractmethod
 import typing as tp
 from matplotlib import pyplot as plt
@@ -18,7 +17,7 @@ class BaseMesh(nn.Module, ABC):
     including rotation matrix generation and mesh properties.
     """
     @abstractmethod
-    def __init__(self, device: torch.device = torch.device("cpu"), dtype: torch.dtype = torch.float32, *args, **kwargs):
+    def __init__(self, device: torch.device = torch.device("cpu"), dtype: torch.dtype = torch.float32, *args: tp.Any, **kwargs: tp.Any) -> None:
         """Initialize the base mesh with device and dtype configuration.
 
         :param device: Computation device (CPU/GPU)
@@ -99,7 +98,7 @@ class BaseMesh(nn.Module, ABC):
                 return False
         return True
 
-    def to_json_dict(self) -> tp.Dict:
+    def to_json_dict(self) -> dict[str, tp.Any]:
         """Return a JSON-serializable dict that describes this mesh and references its tensors.
         The returned dict must contain at least:
           - `"type"`: str, the class name (e.g. "CrystalMesh", "DelaunayMesh").
@@ -115,7 +114,7 @@ class CrystalMesh(BaseMesh):
     orientation sampling.
     """
     def __init__(self, euler_angles: tp.Union[torch.Tensor, tp.List[float]], convention: str = "zyz",
-                 device: torch.device = torch.device("cpu"), dtype: torch.dtype = torch.float32):
+                 device: torch.device = torch.device("cpu"), dtype: torch.dtype = torch.float32) -> None:
         """Initialize the crystal mesh from Euler angles.
 
         The Euler angles describe the orientation of the crystal/molecular frame
@@ -203,7 +202,7 @@ class CrystalMesh(BaseMesh):
         """
         return True
 
-    def to_json_dict(self) -> dict:
+    def to_json_dict(self) -> dict[str, tp.Any]:
         """Serialize crystal mesh to a dictionary."""
         return {
             "type": "CrystalMesh",
@@ -239,7 +238,7 @@ class BaseMeshPowder(BaseMesh):
     utilities for mesh processing.
     """
     @abstractmethod
-    def __init__(self, device: torch.device = torch.device("cpu"), dtype: torch.dtype = torch.float32, *args, **kwargs):
+    def __init__(self, device: torch.device = torch.device("cpu"), dtype: torch.dtype = torch.float32, *args: tp.Any, **kwargs: tp.Any) -> None:
         """Initialize powder mesh base with device configuration.
         :param device: Computation device
         :type device: torch.device
@@ -294,7 +293,6 @@ class BaseMeshPowder(BaseMesh):
 
         R = torch.empty(*phi.shape, 3, 3, dtype=phi.dtype, device=phi.device)
 
-        R[..., 0, 0] = cos_phi * cos_theta
         R[..., 0, 0] = cos_phi * cos_theta
         R[..., 0, 1] = -sin_phi * cos_theta
         R[..., 0, 2] = sin_theta
@@ -417,7 +415,7 @@ class BaseMeshAxial(BaseMeshPowder):
     """
     @abstractmethod
     def __init__(self, device: torch.device = torch.device("cpu"),
-                 dtype: torch.dtype = torch.float32, *args, **kwargs):
+                 dtype: torch.dtype = torch.float32, *args: tp.Any, **kwargs: tp.Any) -> None:
         """Initialize axial powder mesh with device configuration.
 
         :param device: Computation device
@@ -503,7 +501,7 @@ class BaseMeshAxial(BaseMeshPowder):
 
     @property
     @abstractmethod
-    def post_mesh(self):
+    def post_mesh(self) -> tuple[torch.Tensor, torch.Tensor]:
         pass
 
     @abstractmethod

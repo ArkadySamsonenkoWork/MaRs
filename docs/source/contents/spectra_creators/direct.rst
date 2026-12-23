@@ -4,16 +4,19 @@ Direct Fixed-Field Spectra
 ==========================
 
 The :mod:`mars.spectra_manager.spectra_manager_direct` module provides
-:class:`mars.spectra_manager.spectra_manager_direct.BaseDirectSpectra` for
-evaluating EPR signals at user-defined magnetic field points without
-resonance-line searching. It derives from
+:class:`mars.spectra_manager.spectra_manager_direct.DirectDensityTimeSpectra` for
+simulating time-resolved EPR spectra at user-defined magnetic field points
+using the density matrix formalism without resonance-line searching.
+This class derives from
+:class:`mars.spectra_manager.spectra_manager_direct.BaseDirectSpectra`,
+which in turn derives from
 :class:`mars.spectra_manager.spectra_manager.BaseSpectra`.
 
 Computational Workflow
 ----------------------
 
 1. Diagonalize the selected Hamiltonian at each supplied field point.
-2. Compute population or density-matrix evolution through
+2. Compute the density matrix evolution through
    :class:`mars.spectra_manager.spectra_manager_direct.BaseDirectIntensityCalculator`.
 3. Average the resulting signal over powder or crystal orientations.
 
@@ -40,9 +43,9 @@ Given a sample, relaxation context, and tensors ``fields`` (tesla) and
 
 .. code-block:: python
 
-   from mars.spectra_manager.spectra_manager_direct import BaseDirectSpectra
+   from mars.spectra_manager.spectra_manager_direct import DirectDensityTimeSpectra
 
-   creator = BaseDirectSpectra(
+   creator = DirectDensityTimeSpectra(
        freq=9.8e9,
        sample=sample,
        context=context,

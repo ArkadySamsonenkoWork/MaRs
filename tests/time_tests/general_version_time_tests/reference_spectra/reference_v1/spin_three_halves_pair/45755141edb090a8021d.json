@@ -1,0 +1,108 @@
+{
+  "case": {
+    "sample": "spin_three_halves_pair",
+    "family": "general",
+    "sample_kind": "single",
+    "generator_sha256": "1578208f01a32da5eb23b94fd277665723daf6ff6e0c9d9aa31494a286f2d420",
+    "gauss": 0.0024999999441206455,
+    "lorentz": 0.0002500000118743628,
+    "ham_strain": 60000000.0,
+    "start_t": 0.3,
+    "end_t": 0.4,
+    "frequency_hz": 9500000000.0,
+    "temperature_k": 293.0,
+    "harmonic": 1
+  },
+  "field_points": 4097,
+  "mesh_size": 80,
+  "orientation_count": 3162,
+  "angular_interpolation": false,
+  "computational_details": {
+    "integration_chunk_size": 128,
+    "integration_gaussian_cutoff": 2.24,
+    "integration_gaussian_method": "exp",
+    "integration_level": 0,
+    "integration_natural_width": 1e-05,
+    "field_factor": 3,
+    "integration_clamp_width_factor": null,
+    "integration_computation_method": "mean",
+    "res_field_r_tol": 1e-07,
+    "res_field_split_max_iterations": 20,
+    "res_field_chunk_size": "auto",
+    "intensity_threshold": 0.0001,
+    "intensity_threshold_percentile": null,
+    "time_evolution_angle_average_steps": 4,
+    "secular_relative_tolerance": 0.05,
+    "secular_projection_tolerance": 1e-09
+  },
+  "runtime": {
+    "timestamp_utc": "2026-11-24T13:29:19.466411+00:00",
+    "mars_version": "0.0.6.post7",
+    "mars_source_sha256": "14a661c844282fd961686dcce25e09793061f160917d4b38cac108efab857167",
+    "python_version": "3.10.9",
+    "pytorch_version": "2.5.0+cpu",
+    "numpy_version": "1.26.4",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "processor": "Intel64 Family 6 Model 158 Stepping 11, GenuineIntel",
+    "device": "cpu",
+    "cuda_device": null,
+    "cuda_version": null,
+    "dtype": "torch.float64",
+    "torch_threads": 1,
+    "torch_interop_threads": 4
+  },
+  "run_config": {
+    "simulation": {
+      "frequency_hz": 9500000000.0,
+      "temperature_k": 293.0,
+      "harmonic": 1,
+      "recompute_spin_parameters": true,
+      "cpu_threads": 1
+    },
+    "reference": {
+      "output_dir": "reference_spectra/reference_v1",
+      "mesh_size": 80,
+      "interpolate": false,
+      "field_points": 4097,
+      "device": "cpu"
+    },
+    "benchmark": {
+      "result_dir": "benchmarking_result",
+      "mesh_sizes": [
+        20,
+        40,
+        60,
+        80
+      ],
+      "interpolate": false,
+      "device": "cpu",
+      "dtype": "float64",
+      "n_warmup": 2,
+      "n_iterations": 5
+    },
+    "reference_solver": {
+      "res_field_r_tol": 1e-07,
+      "intensity_threshold": 0.0001,
+      "res_field_chunk_size": "auto",
+      "integration_computation_method": "mean"
+    },
+    "benchmark_solver": {
+      "res_field_r_tol": 1e-05,
+      "intensity_threshold": 0.0001,
+      "res_field_chunk_size": "auto",
+      "integration_computation_method": "mean"
+    },
+    "broadening_variants": [
+      {},
+      {
+        "gauss": 0.0005,
+        "lorentz": 0.0005
+      },
+      {
+        "gauss": 0.0025,
+        "lorentz": 0.00025
+      }
+    ]
+  },
+  "csv_sha256": "5cb7eff8314ab2ec27ea82b99295b3997e48c04029107a32b1aa4157e95fecbe"
+}

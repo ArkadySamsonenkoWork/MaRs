@@ -3044,8 +3044,10 @@ class BaseSample(nn.Module):
         """
         electron_contrib = 0
         for idx, electron in enumerate(self.modified_spin_system.electrons):
-            electron_contrib += electron.spin * torch.sum(
-                self.modified_spin_system.g_tensors[idx].tensor[..., :, 0], dim=-1, keepdim=True).abs()
+            g = self.modified_spin_system.g_tensors[idx].tensor
+            electron_contrib += electron.spin * torch.linalg.vector_norm(
+                g[..., 2, :], dim=-1, keepdim=True
+            )
 
         nuclei_contrib = 0
         for idx, nucleus in enumerate(self.modified_spin_system.nuclei):

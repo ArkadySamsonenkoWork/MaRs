@@ -7,7 +7,6 @@ from . import delaunay_mesh
 
 class Mesh3D(delaunay_mesh.DelaunayMesh):
     def __init__(self,
-                 eps: float = 1e-7,
                  phi_limits: tuple[float, float] = (0, 2 * math.pi),
                  initial_grid_frequency: int = 20,
                  interpolation_grid_frequency: int = 40,
@@ -23,8 +22,7 @@ class Mesh3D(delaunay_mesh.DelaunayMesh):
             initial_grid_frequency: Resolution of initial grid
             interpolation_grid_frequency: Resolution of interpolation grid
         """
-        super().__init__(eps=eps,
-                         phi_limits=phi_limits,
+        super().__init__(phi_limits=phi_limits,
                          initial_grid_frequency=initial_grid_frequency,
                          interpolation_grid_frequency=interpolation_grid_frequency,
                          boundaries_cond=boundaries_cond,

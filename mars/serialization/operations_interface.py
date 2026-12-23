@@ -415,18 +415,7 @@ def squeeze(
     """
     trans_func = _get_transform_func(item)
 
-    if dim is None:
-        def _squeeze_batch_only(t: torch.Tensor, protected_tail_dims: int):
-            batch_ndim = t.ndim - protected_tail_dims
-            if batch_ndim < 0:
-                raise ValueError("Invalid protected_tail_dims for tensor rank.")
-            for d in range(batch_ndim - 1, -1, -1):
-                if t.size(d) == 1:
-                    t = t.squeeze(d)
-            return t
-        return trans_func(item, op=_squeeze_batch_only)
-
-    return trans_func(item, op=lambda t, dim: t.squeeze(dim), dim=dim)
+    return trans_func(item, op=torch.squeeze, dim=dim)
 
 
 @tp.overload
@@ -506,8 +495,7 @@ def mask(item: serialized_item_type, mask: torch.Tensor) -> serialized_item_type
     :param item: A single serialized or graph MARS object.
     :param mask: Boolean tensor whose shape equals the batch shape of ``item``.
     :return: A new object with masked batch dimensions.
-    :raises RuntimeError: If ``mask.shape`` does not match the batch shape
-        (raised by PyTorch during ``tensor[mask]``).
+    :raises ValueError: If ``mask.shape`` does not match the batch shape.
     """
     if mask.dtype != torch.bool:
         raise TypeError(
@@ -515,4 +503,4 @@ def mask(item: serialized_item_type, mask: torch.Tensor) -> serialized_item_type
             "For integer-based indexing, use a different operation."
         )
     trans_func = _get_transform_func(item)
-    return trans_func(item, op=lambda t, m: t[m], m=mask)
+    return trans_func(item, op=lambda t, mask: t[mask], mask=mask)

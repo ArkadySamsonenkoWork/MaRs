@@ -590,3 +590,16 @@ class BaseDirectSpectra(BaseSpectra):
         :return: spectra or some resonance data depending on the output_mode
         """
         return super().__call__(sample, fields, time)
+
+
+class DirectDensityTimeSpectra(BaseDirectSpectra):
+    """
+    Class for simulation of time-resolved EPR spectra at specified magnetic fields
+    using the density matrix formalism.
+
+    The spectrum is computed directly at each magnetic field through
+    propagation of the density matrix, accounting for the evolution of
+    populations and coherences under the spin Hamiltonian and relaxation
+    superoperator.
+    """
+

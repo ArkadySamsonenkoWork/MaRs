@@ -10,7 +10,7 @@ The :class:`mars.population.populators.density_population.PropagatorDensityPopul
 This method imposes no approximations on the g-tensor, zero-field splitting, or relaxation superoperator, making it the most general approach for time-dependent density matrix evolution.
 
 For direct evaluation at supplied magnetic field points, use
-:class:`mars.spectra_manager.spectra_manager_direct.BaseDirectSpectra` with
+:class:`mars.spectra_manager.spectra_manager_direct.DirectDensityTimeSpectra` with
 ``populator="propagator"`` and ``hamiltonian_mode="direct"`` to retain the
 full static Hamiltonian. This bypasses resonance-line searching and skips
 broadening parameters (see :ref:`direct-spectra`).
