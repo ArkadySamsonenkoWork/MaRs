@@ -81,10 +81,11 @@ class RWADensityPopulator(core.BaseTimeDepPopulator):
 
         :param disordered: If True, use powder averaging; if False, use crystal geometry. Default is True
 
-        :param angle_average_steps: The number of steps to average the signal
-        intensity over the euler angle rotating over the stationary magnetic field
-        For RWA methods the modification of the initial density is used and this parameter is not used.
-
+        :param angle_average_steps: Number of angular integration points
+            for averaging over rotations about the static magnetic field.
+            This parameter is not used by RWADensityPopulator because
+            the angular average is performed analytically by averaging
+            the initial density matrix.
 
         :param device: device to compute (cpu / gpu)
         :param dtype: dtype of computation
@@ -329,6 +330,38 @@ class RWADensityPopulator(core.BaseTimeDepPopulator):
 
         return rho_avg
 
+    @staticmethod
+    def _select_transition(
+            Gy: torch.Tensor, lvl_down: torch.Tensor, lvl_up: torch.Tensor
+    ) -> torch.Tensor:
+        """Selects the matrix elements of the detection operator corresponding
+        to the specified transitions.
+
+        :param Gy:
+            Detection operator in the Hamiltonian eigenbasis. Shape [..., M, N, N],
+            where M is the number of transitions and N is the number of energy levels.
+        :param lvl_down:
+            Indices of the lower energy levels. Shape [M].
+        :param lvl_up:
+            Indices of the upper energy levels. Shape [M].
+        :return:
+            Detection operator with only the matrix elements connecting the
+            specified energy levels retained. Shape [..., M, N, N].
+        """
+        levels = torch.arange(Gy.shape[-1], device=Gy.device)
+        if lvl_up is None:
+            return Gy
+
+        lower = levels == lvl_down[..., None]
+        upper = levels == lvl_up[..., None]
+
+        mask = (
+                (lower[..., :, None] & upper[..., None, :])
+                | (upper[..., :, None] & lower[..., None, :])
+        )
+
+        return Gy * mask
+
     def _compute_powder(self,
                         time: torch.Tensor, res_fields: torch.Tensor,
                         lvl_down: torch.Tensor, lvl_up: torch.Tensor,
@@ -390,7 +423,9 @@ class RWADensityPopulator(core.BaseTimeDepPopulator):
                                                              *args, **kwargs)
         out = self.solver(
             time, self.liouvilleator.vec(initial_density),
-            evo, tr_matrix_generator, self.liouvilleator.vec(Gy.transpose(-2, -1))
+            evo, tr_matrix_generator, self.liouvilleator.vec(
+                self._select_transition(Gy, lvl_down, lvl_up).transpose(-2, -1)
+            )
         )
         return self._post_compute(out)
 
@@ -452,7 +487,8 @@ class RWADensityPopulator(core.BaseTimeDepPopulator):
                                                              *args, **kwargs)
         out = self.solver(
             time, self.liouvilleator.vec(initial_density),
-            evo, tr_matrix_generator, self.liouvilleator.vec(Gy.transpose(-2, -1))
+            evo, tr_matrix_generator, self.liouvilleator.vec(
+                self._select_transition(Gy, lvl_down, lvl_up).transpose(-2, -1))
         )
         return self._post_compute(out)
 
@@ -472,8 +508,11 @@ class RWADensityPopulator(core.BaseTimeDepPopulator):
         Creates the TransitionMatrixGenerator and dispatches to `_compute_crystal` or `_compute_powder`
         based on `self.disordered`.
 
-        For powder samples: signal = (Ix + Iy) / 2 (averages over Gx and Gy)
-        For crystal samples: signal = Ix (uses only Gx)
+        For powder samples, the initial density matrix is averaged
+        over rotations about the static magnetic field before propagation.
+
+        For crystal samples, the initial density matrix is propagated
+        without angular averaging.
 
         :param time:
             Time points for signal evaluation, shape [T].
@@ -612,8 +651,10 @@ class PropagatorDensityPopulator(RWADensityPopulator):
       - Any kind of zero field splitting.
 
     The propagator is computed over one period of the microwave field and then extrapolated
-    to arbitrary detection times using pereodic solution of time-evolution equation. For disordered (powder) samples,
-    the signal is averaged over the Euler angle γ by evaluating two orthogonal field polarizations.
+    to arbitrary detection times using pereodic solution of time-evolution equation.
+
+    For powder samples, the signal is integrated over rotations about the static magnetic field by evaluating
+    uniformly distributed transverse microwave field directions.
 
     While more computationally demanding than RWA-based methods, this approach is necessary
     for systems where RWA assumptions (close to isotropic g and a total-Sz-conserving

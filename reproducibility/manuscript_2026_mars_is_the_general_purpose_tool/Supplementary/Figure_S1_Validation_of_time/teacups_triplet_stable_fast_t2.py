@@ -1,5 +1,3 @@
-"""Teacups 2.3.0 RWA calculation for the stable spin-polarized triplet."""
-
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import redirect_stdout
 from functools import partial
@@ -34,9 +32,9 @@ T1_US = 3.0  # Time constant per allowed population transfer.
 T2_NS = 10.0  # Total coherence decay time.
 
 # Orientation grid and calculation settings
-POWDER_NODES = 40
+POWDER_NODES = 100
 WORKERS = 2
-FIELDS_PER_BLOCK = 96
+FIELDS_PER_BLOCK = 44
 TIME_FACTOR = 2 * np.pi  # Time conversion for the Teacups preset.
 
 

@@ -70,7 +70,7 @@ For any time :math:`t = kT + \tau`, where :math:`k` is an integer and :math:`0 \
 
 .. math::
 
-   \hat{U}(t, 0) = [\hat{U}(T, 0)]^k \hat{U}(\tau, 0)
+   \hat{U}(t, 0) = \hat{U}(\tau, 0)[\hat{U}(T, 0)]^k
 
 Thus, the propagator need only be computed numerically over one microwave period :math:`[0, T]`. For longer times, the result is obtained by raising the single-period propagator to the :math:`k`-th power.
 
@@ -86,7 +86,7 @@ The observable EPR signal is proportional to the transverse magnetization. In th
 
 .. math::
 
-   S(t) \propto -\,\mathrm{Re}\Big[\,\mathrm{vec}(\hat{G}_X^T)^{\dagger} \cdot \hat{J}(t)\, \vec{\rho}(0)\,\Big]
+   S(t) \propto -\,\mathrm{Re}\Big[\,\mathrm{vec}(\hat{G}_X^T)^T \cdot \hat{J}(t)\, \vec{\rho}(0)\,\Big]
 
 where :math:`\hat{J}(t)` is the accumulated phase-weighted integral described below, evaluated at the propagator power corresponding to :math:`t`. Only the real part of this contraction is physically observable and is returned as the signal.
 
@@ -94,7 +94,7 @@ The continuous-time integrated signal that this discretized construction approxi
 
 .. math::
 
-   I(t) = -\int_0^t \text{Tr}[\hat{G}_X \hat{\rho}(\tau)] \sin(\omega\tau) d\tau
+   S(t) \propto -\int_{kT}^{(k+M)T} \mathrm{Tr}[G_X\rho(\tau)] \sin(\omega\tau)\,d\tau
 
 Computational Implementation
 ----------------------------

@@ -1,5 +1,3 @@
-"""Teacups 2.3.0 RWA calculation for the spin-correlated radical pair."""
-
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import redirect_stdout
 from functools import partial

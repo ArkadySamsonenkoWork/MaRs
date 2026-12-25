@@ -184,7 +184,7 @@ This element represents the rate of transition from population
 Detailed Balance Correction
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-MaRs applies Boltzmann correction only to the population‑population coupling
+The conventional thermal correction in MaRs modifies the population-population coupling
 block of the thermal relaxation superoperator.  Additionally, the **full
 superoperator diagonal** is adjusted to preserve the decay rates and the
 contribution of population loss to dephasing rates.  The algorithm is:
@@ -291,6 +291,13 @@ while the total outflow from each level (the column sum) and the dephasing
 rates are identical to those of the input superoperator. This guarantees
 that observable decay rates (e.g., spontaneous emission or phosphorescence)
 are not artificially altered by the thermal correction.
+
+
+The conventional thermal correction does not modify the off-diagonal
+coherence transfer or population-coherence coupling terms and therefore
+does not generally preserve complete positivity of nonsecular relaxation
+dynamics. For Lindblad relaxation, an alternative thermal correction based on
+KMS detailed balance is available.  See :ref:`kms_lindblad` for the corresponding construction.
 
 
 Spectral Density Correction for Redfield Relaxation

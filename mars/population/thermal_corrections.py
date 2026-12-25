@@ -91,8 +91,8 @@ class ThermalBalanceCorrector:
         self.omega_K = constants.unit_converter(omega_hz, "Hz_to_K")
 
         self.config_dim = self.omega_K.shape[:-2]
-        thermal_balance_mode = init_thermal_balance_mode(thermal_balance_mode)
-        self._thermal_transform = self._thermal_transform_factory(thermal_balance_mode)
+        self.thermal_balance_mode = init_thermal_balance_mode(thermal_balance_mode)
+        self._thermal_transform = self._thermal_transform_factory(self.thermal_balance_mode)
         self.spin_system_dim = energies.shape[-1]
 
     def _thermal_transform_factory(self, thermal_balance_mode: ThermalBalanceMode) -> \
@@ -290,3 +290,218 @@ class ThermalBalanceCorrector:
         thermal_superop[..., pop_indices[:, None], pop_indices[None, :]] = pop_block_new
         thermal_superop[..., torch.arange(N_square), torch.arange(N_square)] = -diag_correction + diagonal_old
         return thermal_superop
+
+
+class KMSThermalBalanceCorrector(ThermalBalanceCorrector):
+    """
+    Utility for enforcing Kubo–Martin–Schwinger (KMS) detailed
+    balance in Lindblad relaxation generators.
+
+    Thermal correction is applied to Hermitian jump operators
+    in the energy eigenbasis. An additional coherent correction
+    operator is constructed from the thermally corrected jump
+    operators to ensure KMS detailed balance with respect to
+    the Gibbs density matrix.
+
+    The construction preserves the general
+    Gorini–Kossakowski–Sudarshan–Lindblad (GKSL) form of the
+    relaxation generator.
+
+    :ivar _operator_transform: Callable implementing the selected
+        thermal transformation of jump operators.
+
+    References
+    ----------
+    Z. Ding, B. Li, and L. Lin,
+    Efficient Quantum Gibbs Samplers with
+    Kubo–Martin–Schwinger Detailed Balance Condition,
+    Communications in Mathematical Physics 406, 67 (2025).
+    https://doi.org/10.1007/s00220-025-05235-3
+    """
+    def __init__(
+            self, energies: torch.Tensor,
+            thermal_balance_mode: tp.Optional[
+                tp.Union[str, ThermalBalanceMode]
+            ] = ThermalBalanceMode.SYMMETRIC):
+        """
+        :param energies: Energy eigenvalues of the spin Hamiltonian
+            in Hz. Shape: [..., N], where N is the dimension of
+            the spin system.
+
+        :param thermal_balance_mode: Strategy for enforcing thermal
+            detailed balance:
+
+            - "skip": Preserve the original jump operators and
+              omit the coherent correction.
+
+            - "symmetric": Adjust upward and downward transition
+              rates while preserving their sum.
+
+            - "complement": Preserve upward transition rates and
+              adjust downward transition rates to satisfy detailed
+              balance.
+
+            The symmetric and complement transformations require
+            Hermitian original jump operators.
+        """
+        super().__init__(energies, thermal_balance_mode)
+
+        self._operator_transform = self._operator_transform_factory(self.thermal_balance_mode)
+
+    def _operator_transform_factory(
+            self, thermal_balance_mode: ThermalBalanceMode
+    ) -> tp.Callable[
+        [torch.Tensor, tp.List[torch.Tensor]],
+        tp.List[torch.Tensor]
+    ]:
+        """
+        Select the thermal transformation of jump operators.
+
+        :param thermal_balance_mode: Thermal balance enforcement mode.
+        :return: Callable implementing the selected transformation.
+        """
+        if thermal_balance_mode == ThermalBalanceMode.SYMMETRIC:
+            return self._compute_operator_transform_symmetric
+
+        elif thermal_balance_mode == ThermalBalanceMode.COMPLEMENT:
+            return self._compute_operator_transform_complement
+
+        else:
+            return self._compute_operator_transform_skip
+
+    def _compute_operator_transform_symmetric(
+            self, temperature: torch.Tensor,
+            operators: tp.List[torch.Tensor]
+    ) -> tp.List[torch.Tensor]:
+        """
+        Apply symmetric thermal correction to Hermitian jump
+        operators.
+
+        The corrected jump operators are defined as:
+
+            B_k[i, j] = sqrt(gamma(x_ij)) * L_k[i, j],
+
+        where L_k are the original jump operators,
+
+            x_ij = omega_K[i, j] / T,
+
+        and the thermal weighting function is
+
+            gamma(x) = 2 / (1 + exp(-x)).
+
+        The transformation preserves the sum of the forward
+        and reverse population transfer rates.
+
+        :param temperature: Absolute temperature in Kelvin.
+        :param operators: Original Hermitian jump operators
+            in the energy eigenbasis.
+        :return: Thermally corrected jump operators.
+        """
+        factor = (2.0 * self._compute_energy_factor(temperature)).sqrt()
+
+        return [factor * operator for operator in operators]
+
+    def _compute_operator_transform_complement(
+            self, temperature: torch.Tensor,
+            operators: tp.List[torch.Tensor]
+    ) -> tp.List[torch.Tensor]:
+        """
+        Apply complement thermal correction to Hermitian jump
+        operators.
+
+        The corrected jump operators are defined as:
+
+            B_k[i, j] = sqrt(gamma(x_ij)) * L_k[i, j],
+
+        where L_k are the original jump operators,
+
+            x_ij = omega_K[i, j] / T,
+
+        and the thermal weighting function is
+
+            gamma(x) = exp(max(x, 0)).
+
+        The transformation preserves upward transition rates
+        and adjusts downward transition rates to satisfy
+        detailed balance.
+
+        :param temperature: Absolute temperature in Kelvin.
+        :param operators: Original Hermitian jump operators
+            in the energy eigenbasis.
+        :return: Thermally corrected jump operators.
+        """
+        x = self.omega_K / temperature
+        factor = torch.exp(0.5 * x.clamp(min=0.0))
+
+        return [factor * operator for operator in operators]
+
+    def _compute_operator_transform_skip(
+            self, temperature: torch.Tensor,
+            operators: tp.List[torch.Tensor]
+    ) -> tp.List[torch.Tensor]:
+        """
+        Return the original jump operators without applying
+        thermal correction.
+
+        :param temperature: Absolute temperature in Kelvin.
+        :param operators: Original jump operators.
+        :return: Original jump operators.
+        """
+        return operators
+
+    def apply_operator_transform(
+            self, temperature: torch.Tensor,
+            operators: tp.List[torch.Tensor]
+    ) -> tp.List[torch.Tensor]:
+        """
+        Apply the selected thermal transformation to jump
+        operators in the energy eigenbasis.
+
+        When thermal correction is enabled, the original
+        jump operators must be Hermitian.
+
+        :param temperature: Absolute temperature in Kelvin.
+        :param operators: Original jump operators.
+            Each operator has shape [..., N, N].
+        :return: Thermally corrected jump operators.
+        """
+        return self._operator_transform(temperature, operators)
+
+    def compute_coherent_correction(
+            self, temperature: torch.Tensor,
+            operators: tp.List[torch.Tensor]
+    ) -> tp.Optional[torch.Tensor]:
+        """
+        Compute the coherent correction operator required
+        to satisfy KMS detailed balance.
+
+        The coherent correction operator is defined as:
+
+            A = sum_k B_k^dagger @ B_k,
+
+            G[i, j] = -0.5j * tanh(x_ij / 4) * A[i, j],
+
+        where B_k are the thermally corrected jump operators
+        and x_ij = omega_K[i, j] / T.
+
+        The operator G is Hermitian and contributes to the
+        relaxation superoperator through the commutator:
+
+            R_G(rho) = -i[G, rho].
+
+        This contribution modifies nonsecular relaxation terms
+        without changing population transfer rates or diagonal
+        coherence decay coefficients.
+
+        :param temperature: Absolute temperature in Kelvin.
+        :param operators: Thermally corrected jump operators
+            in the energy eigenbasis.
+        :return: Coherent correction operator of shape
+            [..., N, N], or None if thermal correction is skipped.
+        """
+        if self.thermal_balance_mode == ThermalBalanceMode.SKIP:
+            return None
+
+        x = self.omega_K / temperature
+        A = sum(operator.mH @ operator for operator in operators)
+        return -0.5j * torch.tanh(x / 4.0) * A

@@ -1415,6 +1415,17 @@ class ResField(nn.Module):
         """
         return self.general_solver.eigen_finder
 
+    @staticmethod
+    def _lowdin_orthogonalization(vectors: torch.Tensor) -> torch.Tensor:
+        """Perform symmetric Löwdin orthogonalization of eigenvectors.
+        :param vectors: Eigenvectors stored in columns, shape [..., K, K].
+        :return: Orthonormalized eigenvectors with the same shape.
+        """
+        overlap = vectors.mH @ vectors
+        eigenvalues, eigenvectors = torch.linalg.eigh(overlap)
+        inverse_sqrt = (eigenvectors * eigenvalues.rsqrt_().unsqueeze(-2)) @ eigenvectors.mH
+        return vectors @ inverse_sqrt
+
     def _prepare_assembly_indexes(
             self, batches: deque[_Record]
     ) -> tuple[torch.Tensor, torch.Tensor, set[int], int]:
@@ -1518,6 +1529,7 @@ class ResField(nn.Module):
             fields[dest] = roots
             energies[dest] = e * frequency
             if basis is not None:
+                vectors = self._lowdin_orthogonalization(vectors.to(complex_dtype))
                 vectors = vectors.to(complex_dtype)
                 i, j = self._pairs[:, ids.remainder(self._pairs.shape[-1])]
                 ix = torch.arange(ids.numel(), device=ids.device)

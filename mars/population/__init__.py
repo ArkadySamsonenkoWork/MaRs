@@ -65,7 +65,7 @@ from .parametric_dependance import profiles, rates
 from .concatination import concat_contexts
 
 from .relaxation_channels.redfield import RedfieldRelaxationChannel
-from .relaxation_channels.lindblad import LindbladRelaxationChannel
+from .relaxation_channels.lindblad import LindbladRelaxationChannel, KMSLindbladRelaxationChannel
 from .relaxation_channels.base_couling_channels import CouplingChannelManager
 
 from .tr_utils import (

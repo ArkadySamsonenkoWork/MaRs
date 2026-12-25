@@ -235,6 +235,16 @@ define relaxation at the operator level:
    if the jump operators already contain the amplitude factor
    (i.e. :math:`L_k = \sqrt{\gamma_k} A_k`).
 
+   The jump operators :math:`L_k = \sqrt{\gamma_k} A_k` can also be supplied to
+   :class:`~mars.population.relaxation_channels.lindblad.KMSLindbladRelaxationChannel`.
+   This channel employs an alternative thermal correction procedure that
+   preserves the Lindblad form of the relaxation generator and thus ensures
+   complete positivity without requiring the secular approximation.
+   For Hermitian input operators and symmetric thermal correction, both
+   channels yield identical population transfer rates and diagonal coherence
+   decay coefficients but generally differ in the nonsecular relaxation terms
+   (see :ref:`kms_lindblad`).
+
    These channels are passed to :class:`~mars.population.contexts.Context`
    via the ``relaxation_coupling_channels`` list and are combined with any
    other relaxation terms automatically.

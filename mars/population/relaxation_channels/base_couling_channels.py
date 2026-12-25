@@ -91,6 +91,8 @@ class BaseRelaxationChannel(torch.nn.Module, ABC):
     """
     Abstract base for relaxation channels (Redfield, Lindblad, etc.).
     """
+    thermal_corrector_class = ThermalBalanceCorrector
+
     def __init__(self,
                  operator_components: tp.List[tp.Tuple[tp.Optional[torch.Tensor],
                  tp.Optional[torch.Tensor]]],
@@ -141,7 +143,7 @@ class BaseRelaxationChannel(torch.nn.Module, ABC):
         self._initialize_components(operator_components)
         thermal_balance_mode = init_thermal_balance_mode(thermal_balance_mode)
         self.thermal_corrector_partial =\
-            functools.partial(ThermalBalanceCorrector, thermal_balance_mode=thermal_balance_mode)
+            functools.partial(self.thermal_corrector_class, thermal_balance_mode=thermal_balance_mode)
 
     def post_init(self, eigen_basis_flag: bool = False, secular: bool = False) -> None:
         """

@@ -1,5 +1,3 @@
-"""Teacups 2.3.0 RWA calculation for the triplet with sublevel-selective decay."""
-
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import redirect_stdout
 from functools import partial
@@ -35,9 +33,9 @@ T2_NS = 10.0  # Total coherence decay time.
 ZFS_LIFETIMES_US = (7.0, 7.0, 1.0)  # Tx, Ty, Tz lifetimes.
 
 # Orientation grid and calculation settings
-POWDER_NODES = 46
+POWDER_NODES = 100
 WORKERS = 2
-FIELDS_PER_BLOCK = 96
+FIELDS_PER_BLOCK = 44
 TIME_FACTOR = 2 * np.pi  # Time conversion for the Teacups preset.
 
 

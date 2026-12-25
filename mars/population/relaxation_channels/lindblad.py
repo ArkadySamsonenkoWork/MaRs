@@ -4,8 +4,11 @@ import torch
 from .. import transform
 from .base_couling_channels import BaseRelaxationChannel
 
-from ..thermal_corrections import ThermalBalanceMode
-
+from ..thermal_corrections import (
+    ThermalBalanceMode,
+    KMSThermalBalanceCorrector,
+    init_thermal_balance_mode
+)
 
 class LindbladRelaxationChannel(BaseRelaxationChannel):
     """
@@ -210,3 +213,223 @@ class LindbladRelaxationChannel(BaseRelaxationChannel):
             f"  eigen_basis={self.eigen_basis_flag}, \n"
             f"  num_jump_operators={len(self.operator_components)}) \n"
         )
+
+
+class KMSLindbladRelaxationChannel(LindbladRelaxationChannel):
+    """
+    Lindblad relaxation channel with Kubo–Martin–Schwinger
+    (KMS) detailed balance.
+
+    Constructs a relaxation superoperator in the general
+    Gorini–Kossakowski–Sudarshan–Lindblad (GKSL) form using
+    thermally corrected jump operators and an additional
+    coherent correction operator.
+
+    When thermal correction is enabled, the original jump
+    operators must be Hermitian. The coherent correction
+    ensures KMS detailed balance with respect to the Gibbs
+    density matrix of the static spin Hamiltonian.
+
+    Unlike thermal correction applied directly to the
+    relaxation superoperator, this construction preserves
+    the GKSL form and therefore guarantees complete positivity
+    and trace preservation of the generated dynamics before
+    any additional secular projection.
+
+    Jump operators are expected to include relaxation rate
+    scaling:
+
+        L_k = sqrt(gamma_k) * A_k,
+
+    where gamma_k is the relaxation rate associated with
+    the dimensionless operator A_k.
+
+    References
+    ----------
+    Z. Ding, B. Li, and L. Lin,
+    Efficient Quantum Gibbs Samplers with
+    Kubo–Martin–Schwinger Detailed Balance Condition,
+    Communications in Mathematical Physics 406, 67 (2025).
+    https://doi.org/10.1007/s00220-025-05235-3
+    """
+
+    thermal_corrector_class = KMSThermalBalanceCorrector
+
+    def _prepare_jump_operators(
+            self, transformation_unitary: tp.Optional[torch.Tensor],
+            fields: tp.Optional[torch.Tensor],
+            energies: torch.Tensor,
+            temperature: torch.Tensor
+    ) -> tp.List[torch.Tensor]:
+        """
+        Construct thermally corrected jump operators in the
+        energy eigenbasis.
+
+        The original jump operators are constructed from their
+        field-independent and field-dependent components and
+        transformed to the energy eigenbasis. Thermal correction
+        is subsequently applied to their matrix elements.
+
+        :param transformation_unitary: Unitary transformation
+            defining the energy eigenbasis.
+            Shape: [..., N, N].
+        :param fields: External magnetic fields in Tesla.
+        :param energies: System eigenenergies in Hz.
+            Shape: [..., N].
+        :param temperature: Absolute temperature in Kelvin.
+        :return: List of thermally corrected jump operators.
+            Each operator has shape [..., N, N].
+        """
+        operators = self.get_coupling_operators(
+            transformation_unitary, fields
+        )
+
+        thermal = self.thermal_corrector_partial(energies)
+
+        return thermal.apply_operator_transform(
+            temperature, operators
+        )
+
+    def transition_rates(
+            self, transformation_unitary: tp.Optional[torch.Tensor],
+            fields: tp.Optional[torch.Tensor],
+            energies: torch.Tensor,
+            temperature: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Compute population transfer rates from thermally
+        corrected jump operators.
+
+        The population transfer rate from state j to state i
+        is defined as:
+
+            W[i, j] = sum_k |B_k[i, j]|^2,
+
+        where B_k are the thermally corrected jump operators.
+
+        The coherent correction does not contribute to
+        population transfer rates.
+
+        :param transformation_unitary: Unitary transformation
+            defining the energy eigenbasis.
+            Shape: [..., N, N].
+        :param fields: External magnetic fields in Tesla.
+        :param energies: System eigenenergies in Hz.
+            Shape: [..., N].
+        :param temperature: Absolute temperature in Kelvin.
+        :return: Population transfer rate matrix W.
+            Shape: [..., N, N].
+            Diagonal elements are zero.
+        """
+        operators = self._prepare_jump_operators(
+            transformation_unitary,
+            fields,
+            energies,
+            temperature
+        )
+
+        return self._compute_transition_rates(operators)
+
+    def dephasing_matrix(
+            self, transformation_unitary: tp.Optional[torch.Tensor],
+            fields: tp.Optional[torch.Tensor],
+            energies: torch.Tensor,
+            temperature: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Compute coherence decay coefficients from thermally
+        corrected jump operators.
+
+        For i != j, the diagonal coherence decay coefficient
+        is defined as:
+
+            Gamma[i, j] =
+                0.5 * (W_out[i] + W_out[j])
+                + 0.5 * sum_k |B_k[i, i] - B_k[j, j]|^2,
+
+        where B_k are the thermally corrected jump operators
+        and W_out[i] is the total population transfer rate
+        out of state i.
+
+        The first term describes coherence decay due to
+        population relaxation. The second term describes
+        pure dephasing.
+
+        The coherent correction does not contribute to the
+        diagonal coherence decay coefficients.
+
+        :param transformation_unitary: Unitary transformation
+            defining the energy eigenbasis.
+            Shape: [..., N, N].
+        :param fields: External magnetic fields in Tesla.
+        :param energies: System eigenenergies in Hz.
+            Shape: [..., N].
+        :param temperature: Absolute temperature in Kelvin.
+        :return: Coherence decay coefficient matrix.
+            Shape: [..., N, N].
+        """
+        operators = self._prepare_jump_operators(
+            transformation_unitary,
+            fields,
+            energies,
+            temperature
+        )
+
+        return self._compute_dephasing_matrix(operators)
+
+    def compute_relaxation_superoperator(
+            self, transformation_unitary: tp.Optional[torch.Tensor],
+            fields: tp.Optional[torch.Tensor],
+            energies: torch.Tensor,
+            temperature: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Compute the relaxation superoperator using thermally
+        corrected jump operators and the coherent correction.
+
+        The relaxation superoperator is defined as:
+
+            R(rho) = sum_k [
+                B_k @ rho @ B_k^dagger
+                - 0.5 * {B_k^dagger @ B_k, rho}
+            ] - i[G, rho],
+
+        where B_k are the thermally corrected jump operators
+        and G is the coherent correction operator.
+
+        The density matrix is vectorized in row-major order.
+
+        If thermal correction is skipped, the relaxation
+        superoperator is constructed from the original jump
+        operators without the coherent correction.
+
+        If self.secular is True, the secular mask is applied
+        to the resulting relaxation superoperator.
+
+        :param transformation_unitary: Unitary transformation
+            defining the energy eigenbasis.
+            Shape: [..., N, N].
+        :param fields: External magnetic fields in Tesla.
+        :param energies: System eigenenergies in Hz.
+            Shape: [..., N].
+        :param temperature: Absolute temperature in Kelvin.
+        :return: Relaxation superoperator in Liouville space.
+            Shape: [..., N**2, N**2].
+        """
+        operators = self.get_coupling_operators(transformation_unitary, fields)
+
+        thermal = self.thermal_corrector_partial(energies)
+        operators = thermal.apply_operator_transform(temperature, operators)
+        G = thermal.compute_coherent_correction(temperature, operators)
+        R = sum(self.liouvilleator.lindblad_dissipator_from_operator(op) for op in operators)
+
+        if G is not None:
+            R = R - 1j * self.liouvilleator.commutator_superop(G)
+
+        if self.secular:
+            R = transform.apply_secular_mask(R)
+
+        return R
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}()"

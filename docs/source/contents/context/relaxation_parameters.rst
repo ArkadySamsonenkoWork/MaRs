@@ -38,6 +38,9 @@ In addition to these rate‑matrix descriptions, MaRs supports first‑principle
 These channels define the system‑bath coupling at the operator level and, for Redfield theory, include an explicit spectral density :math:`J(\omega)`.
 They are specified using the ``relaxation_coupling_channels`` argument of :class:`~mars.population.contexts.Context` and are thoroughly described in :ref:`relaxation_channels`.
 
+For Lindblad relaxation, MaRs also provides an alternative thermal correction based on KMS detailed balance, which preserves complete positivity of nonsecular relaxation dynamics
+(see :ref:`kms_lindblad`).
+
 
 Decay Rates (decay_rates)
 ------------------------------

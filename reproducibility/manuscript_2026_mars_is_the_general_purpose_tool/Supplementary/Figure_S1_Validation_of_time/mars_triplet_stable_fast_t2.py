@@ -1,7 +1,9 @@
-"""MaRs RWA calculation for the stable spin-polarized triplet.
+import sys
+import os
 
-Set DIRECT to True to use the experimental fixed-field calculation.
-"""
+sys.path.append(os.path.abspath(os.path.join(os.getcwd(), '..', '..', "..", "..")))
+
+
 
 from time import perf_counter
 
@@ -37,7 +39,7 @@ T2_NS = 10.0  # Total coherence decay time.
 ZFS_LIFETIMES_US = (np.inf, np.inf, np.inf)  # Tx, Ty, Tz lifetimes.
 
 # Powder grid
-POWDER_GRID_FREQUENCY = 20
+POWDER_GRID_FREQUENCY = 100
 
 
 def _calculate(direct):
@@ -63,15 +65,17 @@ def _calculate(direct):
         dtype=dtype,
         device=device,
     )
-    mesh = mesher.DelaunayMesh(
+    mesh = mesher.AxialMesh(
         initial_grid_frequency=POWDER_GRID_FREQUENCY, dtype=dtype, device=device,
     )
-    cos2 = np.cos(mesh.initial_grid[:, 1].numpy())**2
-    _, triangles = mesh.post_mesh
+    cos2 = np.cos(mesh.initial_grid[:, 0].numpy())**2
+    # Direct MaRs averages the two endpoints of each polar interval.
+    # Record the effective direct weights without altering the solver.
+    _, intervals = mesh.post_mesh
     areas = mesh.areas().numpy()
     weights = np.bincount(
-        triangles.numpy().ravel(),
-        weights=np.repeat(areas / 3, 3),
+        intervals.numpy().ravel(),
+        weights=np.repeat(areas / 2, 2),
         minlength=len(cos2),
     )
     weights /= weights.sum()

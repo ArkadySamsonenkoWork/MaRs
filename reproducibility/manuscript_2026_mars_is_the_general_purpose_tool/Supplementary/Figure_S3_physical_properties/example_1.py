@@ -1,7 +1,7 @@
 """Example 1: photoexcited CT and LE triplets and a singlet (block-diagonal composition).
 
 The spin systems and the relaxation are those of the notebook example_article_1.ipynb. and the manuscript_description
-The test uses only one single orintation
+The calculation uses the supplied H.8 orientation mesh.
 """
 
 
@@ -124,7 +124,7 @@ def get_samples(mesh: mars.mesher.BaseMesh) -> tp.Tuple[
     concated_sample = mars.concat((triplet_ct, triplet_le, singlet))
     return singlet, triplet_le, triplet_ct, concated_sample
 
-def get_decay_contexts(singlet, triplet_le, triplet_ct):
+def get_decay_contexts(singlet, triplet_le, triplet_ct, decay_include=True):
     """
     Create decay contexts for singlet and triplet states.
 
@@ -135,12 +135,12 @@ def get_decay_contexts(singlet, triplet_le, triplet_ct):
     LE triplet decay (rate 1e3 s^-1 per sublevel, xyz basis), CT triplet decay (rate 1e3 s^-1 per sublevel, xyz basis).
     """
     # We do not nessusary need to set basis here, since it has only one state
-    ctx_singlet = population.Context(init_populations=[1.0], decay_rates=[1e7], device=device, dtype=dtype) # We set the decay in 1e7 s^-1
+    ctx_singlet = population.Context(init_populations=[1.0], decay_rates=[1e7 if decay_include else 0.], device=device, dtype=dtype) # We set the decay in 1e7 s^-1
     
     # Herein we already need basis "xyz" and samples which set this basis
-    ctx_le_decay = population.Context(basis="xyz", sample=triplet_le, decay_rates=[1e3, 1e3, 1e3],
+    ctx_le_decay = population.Context(basis="xyz", sample=triplet_le, decay_rates=[1e3 if decay_include else 0.] * 3,
                                       device=device, dtype=dtype)
-    ctx_ct_decay = population.Context(basis="xyz", sample=triplet_ct, decay_rates=[1e3, 1e3, 1e3],
+    ctx_ct_decay = population.Context(basis="xyz", sample=triplet_ct, decay_rates=[1e3 if decay_include else 0.] * 3,
                                       device=device, dtype=dtype)
     
     return ctx_singlet, ctx_le_decay, ctx_ct_decay
@@ -156,7 +156,7 @@ class SpectralDensity:
     frequency ω (rad/s) and temperature T is:
         J(ω) = Σ_k [ δ/(δ^2 + (ω_k+ω)^2) * n(ω_k) + δ/(δ^2 + (ω_k-ω)^2) * (n(ω_k)+1) ]
     where n(ω_k) = 1/(exp(ħω_k/k_B T) - 1) and δ = sqrt(ω_k^2 * exp(ħω_k/k_B T) * n^2)
-    (the broadening is chosen to preserve detailed balance).
+    (exact detailed balance is applied separately by the MaRs channel).
     
     """
 
@@ -240,7 +240,7 @@ def get_copling_operators(triplet):
         )
     return coupling_operators
 
-def get_context_triplet_intra(freq, triplet):
+def get_context_triplet_intra(freq, triplet, redfield_mode="symmetric"):
     """
     Build a context for intra‑triplet Redfield relaxation.
 
@@ -251,12 +251,15 @@ def get_context_triplet_intra(freq, triplet):
     coupling_operators = get_copling_operators(triplet)
     channels = []
     
-    for i, freq in enumerate(frequencies):
-        spectral_density_func = SpectralDensity(freq, dtype, device)
+    for i, mode in enumerate(freq):
+        # Unlike the original "skip" setting, MaRs "symmetric" enforces detailed
+        # balance at each spin transition frequency before building the Redfield
+        # tensor. The broadened Lorentzians alone do not ensure this balance.
+        spectral_density_func = SpectralDensity(mode, dtype, device)
         channels.append(
             population.RedfieldRelaxationChannel(operator_components=[coupling_operators[i]],
                                                  spectral_density_func=spectral_density_func,
-                                                 thermal_balance_mode="skip")  # The thermal balans is already set in spectral function
+                                                 thermal_balance_mode=redfield_mode)
         )
 
     context_triplet_intra = population.Context(
@@ -424,9 +427,11 @@ def get_exchange_contexts(singlet, triplet_ct, triplet_le, full_sample):
     return exch_singlet, exch_triplet
 
 def build_example(secular=False, coherent=True, initial_state="context", initial_grid_frequency=5,
-                  fields=(1.15, 1.35), t_max=5e-06, n_times=60):
-    """Example 1 for one crystal orientation, prepared for DensityTimeEvolution.
+                  fields=(1.15, 1.35), t_max=5e-06, n_times=60, decay_include=True, redfield_mode="symmetric"):
+    """Example 1 for the orientation mesh, prepared for DensityTimeEvolution.
 
+    :param decay_include: Keep the original external loss rates if True. Internal transfer is unchanged.
+    :param redfield_mode: MaRs spectral correction ("symmetric" by default, "skip" for comparison).
     :param secular: Use the secular part of the relaxation superoperator.
     :param coherent: Include the Hamiltonian and the microwave field (False: relaxation superoperator alone).
     :param initial_state: "context" (initial density of the context) or "basis" (all |i><j|).
@@ -438,10 +443,10 @@ def build_example(secular=False, coherent=True, initial_state="context", initial
     """
     mesh = mesher.DelaunayMesh(initial_grid_frequency=initial_grid_frequency, dtype=dtype, device=device)
     singlet, triplet_le, triplet_ct, full_sample = get_samples(mesh)
-    ctx_singlet, ctx_le_decay, ctx_ct_decay = get_decay_contexts(singlet, triplet_le, triplet_ct)
+    ctx_singlet, ctx_le_decay, ctx_ct_decay = get_decay_contexts(singlet, triplet_le, triplet_ct, decay_include)
 
-    ctx_le_intra = get_context_triplet_intra(frequencies, triplet_le)
-    ctx_ct_intra = get_context_triplet_intra(frequencies, triplet_ct)
+    ctx_le_intra = get_context_triplet_intra(frequencies, triplet_le, redfield_mode)
+    ctx_ct_intra = get_context_triplet_intra(frequencies, triplet_ct, redfield_mode)
 
     exch_singlet, exch_triplet = get_exchange_contexts(singlet, triplet_ct, triplet_le, full_sample)
     ctx_le_total = ctx_le_intra + ctx_le_decay

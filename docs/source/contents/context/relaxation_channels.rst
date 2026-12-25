@@ -136,6 +136,16 @@ of the coupling Hamiltonian. The channel internally forms the jump operator
 Thermal balance is applied to the population transfer rates extracted from the Lindblad
 dissipator, supporting ``"skip"`` and ``"symmetric"`` modes.
 
+Alternatively, the
+:class:`~mars.population.relaxation_channels.lindblad.KMSLindbladRelaxationChannel`
+applies thermal correction directly to the jump operators and introduces
+a coherent correction operator. This construction satisfies
+Kubo–Martin–Schwinger (KMS) detailed balance and preserves complete
+positivity property
+
+See :ref:`kms_lindblad` for the mathematical description and
+implementation details.
+
 .. note::
    **Distinction from kinetic rate matrices** –
    When you supply ``thermal_rates`` or ``driven_rates`` via the :class:`~mars.population.contexts.Context`

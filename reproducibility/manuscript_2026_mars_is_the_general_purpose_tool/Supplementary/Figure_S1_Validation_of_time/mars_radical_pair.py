@@ -1,7 +1,8 @@
-"""MaRs RWA calculation for the spin-correlated radical pair.
+import sys
+import os
 
-Set DIRECT to True to use the experimental fixed-field calculation.
-"""
+sys.path.append(os.path.abspath(os.path.join(os.getcwd(), '..', '..', "..", "..")))
+
 
 from time import perf_counter
 

@@ -29,13 +29,27 @@ def relaxation_superoperator(energies: torch.Tensor, temperature: torch.Tensor,
     return total
 
 
-class DensityPropagatorPopulator(PropagatorDensityPopulator):
+class DiagnosticDensityEvolutionPopulator(PropagatorDensityPopulator):
     def __init__(self, *args, secular: bool = False, coherent: bool = True,
                  initial_state: str = "context", **kwargs):
         super().__init__(*args, **kwargs)
         self.secular = secular
         self.coherent = coherent
+        if initial_state not in ("context", "basis"):
+            raise ValueError("initial_state must be 'context' or 'basis'")
         self.initial_state = initial_state
+        self.rho_eq = None
+
+    def _prepare_initial_state(self, initial_density, energies, lvl_down, lvl_up,
+                               full_system_vectors, dtype):
+        """Use matrix units for the Choi test and the MaRs context for physical evolution."""
+        if self.initial_state == "basis":
+            n = energies.shape[-1]
+            return torch.eye(n * n, dtype=dtype, device=energies.device)
+
+        self.rho_eq = self._temp_dependant_init_density(
+            energies, lvl_down, lvl_up, full_system_vectors).to(dtype)
+        return Liouvilleator.vec(initial_density.to(dtype)).unsqueeze(-1)
 
     def _compute_out(self,
                      time: torch.Tensor, res_fields: torch.Tensor,
@@ -55,11 +69,8 @@ class DensityPropagatorPopulator(PropagatorDensityPopulator):
         temperature, H, thermal_superop, driven_superop = generator(time)
         R = relaxation_superoperator(energies, temperature, thermal_superop, driven_superop, self.secular)
 
-        n = energies.shape[-1]
-        if self.initial_state == "context":
-            rho0 = Liouvilleator.vec(initial_density.to(R.dtype)).unsqueeze(-1)
-        else:
-            rho0 = torch.eye(n * n, dtype=R.dtype, device=R.device)  # vec(|i><j|)
+        rho0 = self._prepare_initial_state(
+            initial_density, energies, lvl_down, lvl_up, full_system_vectors, R.dtype)
 
         tau = 1 / resonance_frequency
         periods = torch.ceil(time / tau).to(torch.int64)
@@ -90,10 +101,10 @@ class DensityTimeEvolution(DensityTimeSpectra):
                  b1_field: float = 1e-8, n_steps: int = 16,
                  hamiltonian_mode: str = "direct",
                  device: torch.device = torch.device("cpu"),
-                 
+             
                  dtype: torch.dtype = torch.float64,
                  **kwargs):
-        populator = DensityPropagatorPopulator(
+        populator = DiagnosticDensityEvolutionPopulator(
             b1_field=b1_field, n_steps=n_steps, context=context, init_temperature=temperature,
             secular=secular, coherent=coherent, initial_state=initial_state, device=device, dtype=dtype)
         
@@ -104,10 +115,10 @@ class DensityTimeEvolution(DensityTimeSpectra):
     def _postcompute_batch_data(self, sample, res_fields, intensities, width, F, Gx, Gy, Gz,
                                 full_system_vectors, time, *extras, **kwargs):
         self._transition_levels = (extras[0], extras[1])
-        
         return super()._postcompute_batch_data(sample, res_fields, intensities, width, F, Gx, Gy, Gz,
                                                full_system_vectors, time, *extras, **kwargs)
 
     def _finalize(self, res_fields, intensities, width, gauss, lorentz, fields, lvl_down, lvl_up):
         lvl_down, lvl_up = self._transition_levels
-        return {"res_fields": res_fields, "lvl_down": lvl_down, "lvl_up": lvl_up, "density": intensities}
+        return {"res_fields": res_fields, "lvl_down": lvl_down, "lvl_up": lvl_up, "density": intensities,
+                "rho_eq": self.intensity_calculator.populator.rho_eq}

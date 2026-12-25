@@ -1,5 +1,3 @@
-"""Teacups 2.3.0 RWA calculation for the triplet–doublet pair."""
-
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import redirect_stdout
 from copy import deepcopy
@@ -37,9 +35,9 @@ T2_NS = 10.0  # Total coherence decay time.
 PAIR_LIFETIME_US = 1.0  # Effective lifetime of each eigenstate of the pair.
 
 # Orientation grid and calculation settings
-POWDER_NODES = 46
+POWDER_NODES = 100
 WORKERS = 2
-FIELDS_PER_BLOCK = 28
+FIELDS_PER_BLOCK = 12
 TIME_FACTOR = 2 * np.pi  # Time conversion for the Teacups preset.
 
 

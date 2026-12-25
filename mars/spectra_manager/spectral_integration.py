@@ -1380,7 +1380,7 @@ class AxialSpectraIntegrator(BaseSpectraIntegrator):
 
         A_mean.unsqueeze_(-2)
         B1.unsqueeze_(-2)
-        B2.unsqueeze(-2)
+        B2.unsqueeze_(-2)
         c_extended.unsqueeze_(-2)
 
         def lines_projection(B_val: torch.Tensor):
@@ -1390,7 +1390,7 @@ class AxialSpectraIntegrator(BaseSpectraIntegrator):
             :return: The total intensity at this magnetic field
             """
             ratio = self._infty_ratio(B1, B2, c_extended, B_val)
-            return (ratio * A_mean).sum(dim=1)
+            return (ratio * A_mean).sum(dim=-1)
 
         chunks = spectral_field.split(self.chunk_size, dim=-1)
         result = torch.cat([lines_projection(ch.unsqueeze(-1)) for ch in chunks], dim=-1)

@@ -96,7 +96,7 @@ def get_samples(exchange_value: float, mesh=None):
     )
     return doublet, triplet, sample_complex
 
-def get_contexts(temperature, doublet, triplet, sample_complex):
+def get_contexts(temperature, doublet, triplet, sample_complex, decay_include=True):
     """
     Build relaxation contexts for the doublet, triplet, and coupled system.
 
@@ -116,16 +116,14 @@ def get_contexts(temperature, doublet, triplet, sample_complex):
     H  = H.unsqueeze(-3)
     energies, full_system_vectors = torch.linalg.eigh(H)
 
-    populations_doublet = torch.softmax(
-        constants.unit_converter(-energies, "Hz_to_K") / temperature, dim=-1
-                                )[0, 0]
+    populations_doublet = torch.softmax(constants.unit_converter(-energies, "Hz_to_K") / temperature, dim=-1)[0, 0]
     
     # Triplet context in xyz basis with initial population in the third sublevel
     context_triplet_xyz = population.Context(
         basis="xyz",
         sample=triplet,
         init_populations=[0.0, 0.0, 1.0],
-        decay_rates=[0.0, 0.0, 0.0],
+        decay_rates=[0.0, 0.0, 0.0] if decay_include else None,
         dtype=dtype,
     )
 
@@ -164,22 +162,24 @@ def get_contexts(temperature, doublet, triplet, sample_complex):
     return context_doublet, context_triplet_total, context_complex
 
 def build_example(secular=False, coherent=True, initial_state="context", initial_grid_frequency=5,
-                  exchange=300e6, fields=(0.28, 0.42), t_max=0.0001, n_times=60):
-    """Example 2 for one crystal orientation, prepared for DensityTimeEvolution.
+                  exchange=300e6, fields=(0.28, 0.42), t_max=0.0001, n_times=60, decay_include=True):
+    """Example 2 for the orientation mesh, prepared for DensityTimeEvolution.
 
+    :param decay_include: Keep the original external loss rates if True. Internal transfer is unchanged.
     :param secular: Use the secular part of the relaxation superoperator.
     :param coherent: Include the Hamiltonian and the microwave field (False: relaxation superoperator alone).
     :param initial_state: "context" (initial density of the context) or "basis" (all |i><j|).
 
-    :param exchange: Exchange constant (Hz).
+    :param exchange: Coefficient of S1·S2 in Hz, equal to -2J in the manuscript.
     :param fields: Field range (T) in which the resonance fields are searched.
     :param t_max: Largest time (s).
     :param n_times: Number of time points (logarithmic grid).
     :return: dict with the sample, the creator (DensityTimeEvolution), the fields, the times and a title.
     """
+    # This example has no external decay. False omits the explicit zero rates.
     mesh = mesher.DelaunayMesh(initial_grid_frequency=initial_grid_frequency, dtype=dtype, device=device)
     doublet, triplet, sample_complex = get_samples(exchange, mesh)
-    context_doublet, context_triplet, context_complex = get_contexts(temperature, doublet, triplet, sample_complex)
+    context_doublet, context_triplet, context_complex = get_contexts(temperature, doublet, triplet, sample_complex, decay_include=decay_include)
 
     creator = DensityTimeEvolution(freq=freq_res, sample=sample_complex, context=context_complex, temperature=temperature,
                                    secular=secular, coherent=coherent, initial_state=initial_state,
@@ -188,4 +188,4 @@ def build_example(secular=False, coherent=True, initial_state="context", initial
     time = torch.logspace(math.log10(10 * tau), math.log10(t_max), n_times, dtype=dtype, device=device)
     return dict(sample=sample_complex, creator=creator,
                 fields=torch.linspace(fields[0], fields[1], 1000, dtype=dtype, device=device),
-                time=time, title=f"Example 2: doublet–triplet complex, J = {exchange / 1e6:g} MHz")
+                time=time, title=f"Example 2: doublet–triplet complex, J = {-exchange / 2e6:g} MHz")
