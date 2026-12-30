@@ -35,7 +35,7 @@ The following thermal correction modes are supported:
    \begin{cases}
        1, & \text{skip},\\
        \dfrac{2}{1+\exp(-x)}, & \text{symmetric},\\
-       \exp(\max(x,0)), & \text{complement}.
+       \exp(\min(x,0)), & \text{complement}.
    \end{cases}
 
 The symmetric and complement modes satisfy the detailed balance

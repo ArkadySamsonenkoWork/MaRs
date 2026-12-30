@@ -2,13 +2,10 @@ import typing as tp
 import torch
 
 from .. import transform
-from .base_couling_channels import BaseRelaxationChannel
+from .base_coupling_channels import BaseRelaxationChannel
 
-from ..thermal_corrections import (
-    ThermalBalanceMode,
-    KMSThermalBalanceCorrector,
-    init_thermal_balance_mode
-)
+from ..thermal_corrections import ThermalBalanceMode, KMSThermalBalanceCorrector
+
 
 class LindbladRelaxationChannel(BaseRelaxationChannel):
     """
@@ -58,8 +55,13 @@ class LindbladRelaxationChannel(BaseRelaxationChannel):
               population rates and enforces detailed balance on all transitions.
               Both upward and downward rates are adjusted to preserve the average
               coupling strength while satisfying
-            - "complement" (or `ThermalBalanceMode.COMPLEMENT`): Fills only
-              missing zero entries in the upward transition matrix
+            - "complement" (or `ThermalBalanceMode.COMPLEMENT`):
+              Preserves nonzero downward transition rates and recalculates
+              the corresponding upward transition rates using the Boltzmann
+              factor. If only one of two reverse transition rates is nonzero,
+              the missing rate is calculated from the existing rate using
+              detailed balance.
+
             Default is "skip"
 
         :raises ValueError: If `thermal_balance_mode` is a string that does not
@@ -68,107 +70,28 @@ class LindbladRelaxationChannel(BaseRelaxationChannel):
             `ThermalBalanceMode` enum, nor `None`.
         """
         super().__init__(operator_components, thermal_balance_mode)
-        if thermal_balance_mode == ThermalBalanceMode.COMPLEMENT:
-            raise NotImplementedError(
-                "LindbladRelaxationChannel currently supports only skip and compliment thermal balance"
-            )
         self.liouvilleator = transform.Liouvilleator
 
-    def transition_rates(
-            self, transformation_unitary: tp.Optional[torch.Tensor],
-            fields: tp.Optional[torch.Tensor], energies: torch.Tensor,
-            temperature: torch.Tensor) -> torch.Tensor:
+    def _rates_and_spectral_weights(
+            self, operators: tp.List[torch.Tensor],
+            energies: torch.Tensor, temperature: torch.Tensor
+    ) -> tp.Tuple[torch.Tensor, None]:
         """
-        Compute the population transfer rate matrix.
+        Compute population transfer rates from jump operators.
 
-        :param transformation_unitary: Transformation matrix from one basis to another
-            Shape: (..., N, N): V_new = U * V * U^dagger, where U is transformation matrix, V is coupling operator.
-        :param fields: External magnetic fields in T. The shape [..., N, N]
-        :param energies: System eigenenergies in Hz. The shape [..., N]
-        :param temperature: The system stationary temperature  in Kelvin.
-        The shape is [] or [t], where t is number of time-steps.
-        :return: Rate matrix W.
+            W[a, c] = sum_k |(L_k)[a, c]|^2,   a != c
+
+        The thermal balance correction is then applied to W.
+
+        :param operators: Uncorrected jump operators L_k in the eigenbasis,
+            with the rate scaling included. Each shape: [..., N, N].
+        :param energies: System eigenenergies in Hz. Shape: [..., N].
+        :param temperature: Temperature in Kelvin.
+        :return: (W, None). W has shape [..., N, N]; there is no spectral density.
         """
-        """Compute population transfer rates W_{a<-c} = Σ_k |(L_k)_{ac}|²."""
-        jump_ops = self.get_coupling_operators(transformation_unitary, fields)
-        return self.thermal_corrector_partial(energies).apply_matrix_transform(
-            temperature, self._compute_transition_rates(jump_ops)
-        )
-
-    def _compute_transition_rates(self, operators: tp.List[torch.Tensor]) -> torch.Tensor:
-        """
-       Compute secular population transfer rates W_a<-c.
-
-       Mathematical formulation
-
-       The rate from state c to state a is given by Fermi's Golden Rule summed over
-       all coupling operators k:
-       W_a<-c = sum_k |(A_k)_ac|^2
-       where omega_ca = E_c - E_a.
-
-       :param operators: List of coupling operators in eigenbasis.
-           Each Shape: (..., N, N).
-       :return: Transition rate matrix W. Shape: (..., N, N).
-           W[a, c] is the rate c -> a. Diagonal is zero.
-       """
-        dtype = torch.float32 if (operators[0].dtype == torch.complex64) else torch.float64
-        device = operators[0].device
-        shape = operators[0].shape
-        W = torch.zeros(shape, dtype=dtype, device=device)
-
-        for op in operators:
-            W += op.abs() ** 2
-        N = W.shape[-1]
-        W.masked_fill_(torch.eye(N, device=W.device, dtype=torch.bool), 0.0)
-        return W
-
-    def dephasing_matrix(
-            self, transformation_unitary: tp.Optional[torch.Tensor],
-            fields: tp.Optional[torch.Tensor], energies: torch.Tensor,
-            temperature: torch.Tensor) -> torch.Tensor:
-        """
-        Public wrapper for dephasing rate calculation.
-
-        :param transformation_unitary: Transformation matrix from one basis to another
-            Shape: (..., N, N): V_new = U * V * U^dagger, where U is transformation matrix, V is coupling operator.
-        :param fields: External magnetic fields in T. The shape [..., N, N]
-        :param energies: System eigenenergies in Hz. The shape [..., N]
-        :param temperature: The system stationary temperature  in Kelvin.
-        The shape is [] or [t], where t is number of time-steps.
-        :return: Dephasing rates.
-        """
-        jump_ops = self._prepare_jump_operators(transformation_unitary, fields)
-        return self._compute_dephasing_matrix(jump_ops)
-
-    def _compute_dephasing_matrix(self, operators: tp.List[torch.Tensor]) -> torch.Tensor:
-        """
-        Compute pure dephasing rates for coherences rho_ab (a != b).
-
-        Mathematical formulation
-
-        In the secular approximation, the decay rate of coherence rho_ab
-        due to population relaxation is:
-        Gamma_ab_pop = 0.5 * (W_sum_a + W_sum_b)
-        where W_sum_i is the total rate out of state i.
-
-        Additionally, pure dephasing (elastic scattering) contributes:
-        Gamma_ab_pure = 0.5 * sum_k |A^k_aa - A^k_bb|^2
-
-        This method computes the total dephasing rate.
-
-        :param operators: List of coupling operators. Each Shape: (..., N, N).
-        :return: Dephasing rate matrix. Shape: (..., N, N).
-        """
-        W = self._compute_transition_rates(operators)
-        rate_out = W.sum(dim=-2, keepdim=True)
-        gamma_pop = 0.5 * (rate_out + rate_out.transpose(-1, -2))
-
-        pure_dephasing = torch.zeros_like(gamma_pop)
-        for op in operators:
-            diag = torch.diagonal(op, dim1=-2, dim2=-1)
-            diff = diag.unsqueeze(-2) - diag.unsqueeze(-1)
-            pure_dephasing += diff.abs() ** 2 * 0.5
-        return gamma_pop + pure_dephasing
+        W = self._golden_rule_rates(operators)
+        corrector = self.thermal_corrector_partial(energies)
+        return corrector.apply_matrix_transform(temperature, W), None
 
     def compute_relaxation_superoperator(
             self, transformation_unitary: tp.Optional[torch.Tensor],
@@ -196,11 +119,9 @@ class LindbladRelaxationChannel(BaseRelaxationChannel):
         The shape is [] or [t], where t is number of time-steps
         :return: Superoperator matrix. Shape: (..., N^2, N^2).
         """
-        operators = self.get_coupling_operators(transformation_unitary, fields)
+        operators = self.get_coupling_operators(transformation_unitary, fields, energies, temperature)
         R_raw = sum(self.liouvilleator.lindblad_dissipator_from_operator(operator) for operator in operators)
-        R_raw = self.thermal_corrector_partial(energies).apply_superoperator_transform(
-            temperature, R_raw
-        )
+        R_raw = self.thermal_corrector_partial(energies).apply_superoperator_transform(temperature, R_raw)
         if self.secular:
             return transform.apply_secular_mask(R_raw)
         else:
@@ -255,127 +176,71 @@ class KMSLindbladRelaxationChannel(LindbladRelaxationChannel):
 
     thermal_corrector_class = KMSThermalBalanceCorrector
 
-    def _prepare_jump_operators(
+    def get_coupling_operators(
             self, transformation_unitary: tp.Optional[torch.Tensor],
             fields: tp.Optional[torch.Tensor],
             energies: torch.Tensor,
             temperature: torch.Tensor
     ) -> tp.List[torch.Tensor]:
         """
-        Construct thermally corrected jump operators in the
-        energy eigenbasis.
+        Construct thermally corrected jump operators in the eigenbasis.
 
-        The original jump operators are constructed from their
-        field-independent and field-dependent components and
-        transformed to the energy eigenbasis. Thermal correction
-        is subsequently applied to their matrix elements.
+        Steps:
 
-        :param transformation_unitary: Unitary transformation
-            defining the energy eigenbasis.
-            Shape: [..., N, N].
-        :param fields: External magnetic fields in Tesla.
-        :param energies: System eigenenergies in Hz.
-            Shape: [..., N].
-        :param temperature: Absolute temperature in Kelvin.
-        :return: List of thermally corrected jump operators.
-            Each operator has shape [..., N, N].
+        1. Build the jump operators L_k and transform them to the eigenbasis
+           with the base method.
+
+        2. Compute for each pair of levels:
+
+               x[i, j] = (E_j - E_i) / (k_B * T)
+
+           x > 0 corresponds to the downward transition j -> i,
+           x < 0 to the upward one.
+
+        3. Scale the matrix elements:
+
+               B_k[i, j] = sqrt(gamma(x[i, j])) * L_k[i, j]
+
+           where gamma(x) depends on the thermal balance mode:
+
+               "skip":       gamma(x) = 1
+               "symmetric":  gamma(x) = 2 / (1 + exp(-x))
+               "complement": gamma(x) = exp(min(x, 0))
+
+        In "symmetric" and "complement" modes the operators L_k must be
+        Hermitian.
+
+        :param transformation_unitary: Transformation matrix U to the eigenbasis.
+            Shape: [..., N, N]. Can be None if `eigen_basis_flag` is True.
+        :param fields: External magnetic fields in T. Shape: [..., K].
+            If None, only the field-independent components are used.
+        :param energies: System eigenenergies in Hz. Shape: [..., N].
+        :param temperature: Temperature in Kelvin.
+        :return: List of corrected jump operators B_k.
+            Each shape: [..., K, N, N].
         """
-        operators = self.get_coupling_operators(
-            transformation_unitary, fields
-        )
-
+        operators = super().get_coupling_operators(transformation_unitary, fields, energies, temperature)
         thermal = self.thermal_corrector_partial(energies)
+        return thermal.apply_operator_transform(temperature, operators)
 
-        return thermal.apply_operator_transform(
-            temperature, operators
-        )
-
-    def transition_rates(
-            self, transformation_unitary: tp.Optional[torch.Tensor],
-            fields: tp.Optional[torch.Tensor],
-            energies: torch.Tensor,
-            temperature: torch.Tensor
-    ) -> torch.Tensor:
+    def _rates_and_spectral_weights(
+            self, operators: tp.List[torch.Tensor],
+            energies: torch.Tensor, temperature: torch.Tensor
+    ) -> tp.Tuple[torch.Tensor, None]:
         """
-        Compute population transfer rates from thermally
-        corrected jump operators.
+        Compute population transfer rates from corrected jump operators.
 
-        The population transfer rate from state j to state i
-        is defined as:
+            W[a, c] = sum_k |(B_k)[a, c]|^2,   a != c
 
-            W[i, j] = sum_k |B_k[i, j]|^2,
+        No correction is applied here: the operators B_k are already
+        thermally corrected by `get_coupling_operators`.
 
-        where B_k are the thermally corrected jump operators.
-
-        The coherent correction does not contribute to
-        population transfer rates.
-
-        :param transformation_unitary: Unitary transformation
-            defining the energy eigenbasis.
-            Shape: [..., N, N].
-        :param fields: External magnetic fields in Tesla.
-        :param energies: System eigenenergies in Hz.
-            Shape: [..., N].
-        :param temperature: Absolute temperature in Kelvin.
-        :return: Population transfer rate matrix W.
-            Shape: [..., N, N].
-            Diagonal elements are zero.
+        :param operators: Corrected jump operators B_k. Each shape: [..., N, N].
+        :param energies: Unused, kept for the common interface.
+        :param temperature: Unused, kept for the common interface.
+        :return: (W, None). W has shape [..., N, N]; there is no spectral density.
         """
-        operators = self._prepare_jump_operators(
-            transformation_unitary,
-            fields,
-            energies,
-            temperature
-        )
-
-        return self._compute_transition_rates(operators)
-
-    def dephasing_matrix(
-            self, transformation_unitary: tp.Optional[torch.Tensor],
-            fields: tp.Optional[torch.Tensor],
-            energies: torch.Tensor,
-            temperature: torch.Tensor
-    ) -> torch.Tensor:
-        """
-        Compute coherence decay coefficients from thermally
-        corrected jump operators.
-
-        For i != j, the diagonal coherence decay coefficient
-        is defined as:
-
-            Gamma[i, j] =
-                0.5 * (W_out[i] + W_out[j])
-                + 0.5 * sum_k |B_k[i, i] - B_k[j, j]|^2,
-
-        where B_k are the thermally corrected jump operators
-        and W_out[i] is the total population transfer rate
-        out of state i.
-
-        The first term describes coherence decay due to
-        population relaxation. The second term describes
-        pure dephasing.
-
-        The coherent correction does not contribute to the
-        diagonal coherence decay coefficients.
-
-        :param transformation_unitary: Unitary transformation
-            defining the energy eigenbasis.
-            Shape: [..., N, N].
-        :param fields: External magnetic fields in Tesla.
-        :param energies: System eigenenergies in Hz.
-            Shape: [..., N].
-        :param temperature: Absolute temperature in Kelvin.
-        :return: Coherence decay coefficient matrix.
-            Shape: [..., N, N].
-        """
-        operators = self._prepare_jump_operators(
-            transformation_unitary,
-            fields,
-            energies,
-            temperature
-        )
-
-        return self._compute_dephasing_matrix(operators)
+        return self._golden_rule_rates(operators), None
 
     def compute_relaxation_superoperator(
             self, transformation_unitary: tp.Optional[torch.Tensor],
@@ -416,10 +281,9 @@ class KMSLindbladRelaxationChannel(LindbladRelaxationChannel):
         :return: Relaxation superoperator in Liouville space.
             Shape: [..., N**2, N**2].
         """
-        operators = self.get_coupling_operators(transformation_unitary, fields)
-
+        operators = self.get_coupling_operators(transformation_unitary, fields, energies, temperature)
         thermal = self.thermal_corrector_partial(energies)
-        operators = thermal.apply_operator_transform(temperature, operators)
+
         G = thermal.compute_coherent_correction(temperature, operators)
         R = sum(self.liouvilleator.lindblad_dissipator_from_operator(op) for op in operators)
 

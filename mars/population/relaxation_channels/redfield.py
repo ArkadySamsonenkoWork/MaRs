@@ -6,7 +6,7 @@ from enum import Enum
 
 from .. import transform
 from ... import constants
-from .base_couling_channels import BaseRelaxationChannel
+from .base_coupling_channels import BaseRelaxationChannel
 
 from ..thermal_corrections import ThermalBalanceMode
 
@@ -46,7 +46,7 @@ class RedfieldRelaxationChannel(BaseRelaxationChannel):
         operator_components: tp.List[tp.Tuple[tp.Optional[torch.Tensor], tp.Optional[torch.Tensor]]],
         spectral_density_func: tp.Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
         thermal_balance_mode: tp.Optional[tp.Union[str, ThermalBalanceMode]] = None):
-        """
+        r"""
         Initialize the Redfield relaxation channel with thermal balance settings.
 
         :param operator_components:
@@ -107,16 +107,22 @@ class RedfieldRelaxationChannel(BaseRelaxationChannel):
               high-temperature limits ($k_B T \gg \hbar\omega$) or non-thermal baths or
                when the spectral function is already balanced.
               *Default if None is provided.*
+
             - "symmetric" (or `ThermalBalanceMode.SYMMETRIC`): Symmetrizes the
               spectral density and enforces detailed balance on all transitions.
               Both upward and downward rates are adjusted to preserve the average
               coupling strength while satisfying
               $J(-\omega) = J(\omega)e^{-\hbar\omega/k_BT}$.
-            - "complement" (or `ThermalBalanceMode.COMPLEMENT`): Fills only
-              missing zero entries in the upward transition matrix ($\omega < 0$)
-              using the corresponding downward transitions ($\omega > 0$) and the
-              Boltzmann factor. Preserves user-computed downward rates exactly.
 
+            - "complement" (or `ThermalBalanceMode.COMPLEMENT`):
+              Preserves nonzero spectral densities at positive transition
+              frequencies (downward transitions) and recalculates the
+              corresponding spectral densities at negative frequencies
+              (upward transitions) according to
+              $J(-\omega) = J(\omega)e^{-\hbar\omega/(k_B T)}$
+              for $\omega > 0$. If only one of the two spectral densities
+              is nonzero, the missing value is calculated from the existing
+              value using detailed balance.
             Default is "skip"
 
         :raises ValueError: If `thermal_balance_mode` is a string that does not
@@ -150,109 +156,26 @@ class RedfieldRelaxationChannel(BaseRelaxationChannel):
         J_raw = self.spectral_density_func(omega_hz * 2 * math.pi, temperature)
         return self.thermal_corrector_partial(energies).apply_matrix_transform(temperature, J_raw)
 
-    def _compute_transition_rates(self, operators: tp.List[torch.Tensor],
-                                  spec_density: torch.Tensor) -> torch.Tensor:
-        """
-       Compute secular population transfer rates W_a<-c.
-
-       Mathematical formulation
-
-       The rate from state c to state a is given by Fermi's Golden Rule summed over
-       all coupling operators k:
-       W_a<-c = sum_k |(A_k)_ac|^2 * J(omega_ca)
-       where omega_ca = E_c - E_a. Note that 'spec_density' is indexed as J_ca.
-
-       :param operators: List of coupling operators in eigenbasis.
-           Each Shape: (..., N, N).
-       :param spec_density: Spectral density matrix J(omega_cd). Shape: (..., N, N).
-       :return: Transition rate matrix W. Shape: (..., N, N).
-           W[a, c] is the rate c -> a. Diagonal is zero.
-       """
-        W = torch.zeros_like(spec_density)
-        J_trans = spec_density
-
-        for op in operators:
-            sq = op.abs() ** 2
-            W += sq * J_trans
-        N = operators[0].shape[-1] if operators else spec_density.shape[-1]
-        diag_mask = torch.eye(N, device=W.device, dtype=torch.bool)
-        W = W.masked_fill_(diag_mask, 0.0)
-        return W
-
-    def transition_rates(
-            self, transformation_unitary: tp.Optional[torch.Tensor],
-            fields: tp.Optional[torch.Tensor], energies: torch.Tensor,
-            temperature: torch.Tensor) -> torch.Tensor:
-        """
-        Compute the population transfer rate matrix.
-
-        :param transformation_unitary: Transformation matrix from one basis to another
-            Shape: (..., N, N): V_new = U * V * U^dagger, where U is transformation matrix, V is coupling operator.
-        :param fields: External magnetic fields in T. The shape [..., N, N]
-        :param energies: System eigenenergies in Hz. The shape [..., N]
-        :param temperature: The system stationary temperature  in Kelvin.
-        The shape is [] or [t], where t is number of time-steps.
-        :return: Rate matrix W.
-        """
-        operators = self.get_coupling_operators(transformation_unitary, fields)
-        spec_density = self._get_spectral_density_matrix(energies, temperature)
-        return self._compute_transition_rates(operators, spec_density)
-
-    def _compute_dephasing_matrix(
+    def _rates_and_spectral_weights(
             self, operators: tp.List[torch.Tensor],
-            spec_density: torch.Tensor) -> torch.Tensor:
+            energies: torch.Tensor, temperature: torch.Tensor
+    ) -> tp.Tuple[torch.Tensor, torch.Tensor]:
         """
-        Compute pure dephasing rates for coherences rho_ab (a != b).
+        Compute population transfer rates using the spectral density.
 
-        Mathematical formulation
+            W[a, c] = J(omega_ca) * sum_k |(A_k)[a, c]|^2,   a != c
 
-        In the secular approximation, the decay rate of coherence rho_ab
-        due to population relaxation is:
-        Gamma_ab_pop = 0.5 * (W_sum_a + W_sum_b)
-        where W_sum_i is the total rate out of state i.
+        where omega_ca = E_c - E_a. The thermal balance correction is
+        applied to J inside `_get_spectral_density_matrix`.
 
-        Additionally, pure dephasing (elastic scattering) contributes:
-        Gamma_ab_pure = 0.5 * sum_k |A^k_aa - A^k_bb|^2 * J(0)
-
-        This method computes the total dephasing rate.
-
-        :param operators: List of coupling operators. Each Shape: (..., N, N).
-        :param spec_density: Spectral density. Shape: (..., N, N).
-        :return: Dephasing rate matrix. Shape: (..., N, N).
+        :param operators: Coupling operators A_k in the eigenbasis.
+            Each shape: [..., N, N].
+        :param energies: System eigenenergies in Hz. Shape: [..., N].
+        :param temperature: Temperature in Kelvin.
+        :return: (W, J), both with shape [..., N, N].
         """
-        W = self._compute_transition_rates(operators, spec_density)
-
-        rate_out = W.sum(dim=-2, keepdim=True)
-        gamma_pop = 0.5 * (rate_out + rate_out.transpose(-1, -2))
-        J0 = spec_density.diagonal(offset=0, dim1=-2, dim2=-1)
-
-        pure_dephasing = torch.zeros_like(gamma_pop)
-        for op in operators:
-            op_diag = torch.diagonal(op, offset=0, dim1=-2, dim2=-1)
-            diff = op_diag.unsqueeze(-2) - op_diag.unsqueeze(-1)
-            sq_diff = diff.abs() ** 2
-            pure_dephasing += sq_diff * J0.unsqueeze(-1).mul(0.5)
-
-        return gamma_pop + pure_dephasing
-
-    def dephasing_matrix(
-            self, transformation_unitary: tp.Optional[torch.Tensor],
-            fields: tp.Optional[torch.Tensor],
-            energies: torch.Tensor, temperature: torch.Tensor) -> torch.Tensor:
-        """
-        Public wrapper for dephasing rate calculation.
-
-        :param transformation_unitary: Transformation matrix from one basis to another
-            Shape: (..., N, N): V_new = U * V * U^dagger, where U is transformation matrix, V is coupling operator.
-        :param fields: External magnetic fields in T. The shape [..., N, N]
-        :param energies: System eigenenergies in Hz. The shape [..., N]
-        :param temperature: The system stationary temperature  in Kelvin.
-        The shape is [] or [t], where t is number of time-steps.
-        :return: Dephasing rates.
-        """
-        operators = self.get_coupling_operators(transformation_unitary, fields)
-        spec_density = self._get_spectral_density_matrix(energies, temperature)
-        return self._compute_dephasing_matrix(operators, spec_density)
+        J = self._get_spectral_density_matrix(energies, temperature)
+        return self._golden_rule_rates(operators, J), J
 
     def _secular_superoperator_4d(
             self, operators: tp.List[torch.Tensor],
@@ -275,8 +198,8 @@ class RedfieldRelaxationChannel(BaseRelaxationChannel):
         :param spec_density: Spectral density matrix.
         :return: 4D Relaxation tensor. Shape: (..., N, N, N, N).
         """
-        W = self._compute_transition_rates(operators, spec_density)
-        gamma = self._compute_dephasing_matrix(operators, spec_density)
+        W = self._golden_rule_rates(operators, spec_density)
+        gamma = self._coherence_decay_rates(operators, W, spec_density)
 
         N = W.shape[-1]
         device = W.device
@@ -334,10 +257,7 @@ class RedfieldRelaxationChannel(BaseRelaxationChannel):
         N = ref_op.shape[-1]
         device = ref_op.device
 
-        A_Aconj_sum = torch.zeros(
-                spec_density.shape[:-2] + (N, N, N, N), dtype=ref_op.dtype, device=device)
-        for op in operators:
-            A_Aconj_sum += torch.einsum("...ab,...cd->...abcd", op, op.conj())
+        A_Aconj_sum = sum(torch.einsum("...ab,...cd->...abcd", op, op.conj()) for op in operators)
 
         #1. Term 1
         eye = torch.eye(N, device=device, dtype=ref_op.dtype)
@@ -371,10 +291,8 @@ class RedfieldRelaxationChannel(BaseRelaxationChannel):
         The shape is [] or [t], where t is number of time-steps.
         :return: Tensor R_abcd. Shape: (..., N, N, N, N).
         """
-        operators = self.get_coupling_operators(transformation_unitary, fields)
-        spec_density_matrix = self._get_spectral_density_matrix(
-            energies, temperature
-        )
+        operators = self.get_coupling_operators(transformation_unitary, fields, energies, temperature)
+        spec_density_matrix = self._get_spectral_density_matrix(energies, temperature)
         if self.secular:
             return self._secular_superoperator_4d(operators, spec_density_matrix)
         else:
@@ -421,7 +339,6 @@ class RedfieldRelaxationChannel(BaseRelaxationChannel):
         """
         cls_name = self.__class__.__name__
 
-        # Thermal Balance Mode
         if hasattr(self, "thermal_balance_mode"):
             mode = self.thermal_balance_mode
             thermal_mode = mode.value if hasattr(mode, "value") else str(mode)

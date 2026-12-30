@@ -77,13 +77,15 @@ The Redfield channel requires a spectral density function
 - Returns :math:`J(\omega)` with the same shape as *omega_rad_s*.
 - The output must be in **rad/s** and should be non‑negative for positive frequencies.
 
-A simple Ohmic spectral density with a Debye cutoff can be defined as:
+For complement mode, the following example supplies the downward branch
+of an Ohmic spectral density with a Debye cutoff. The thermal correction
+then calculates the upward branch from detailed balance:
 
 .. code:: python
 
    def ohmic_debye(omega, temperature, eta=1.0, omega_c=1e12):
        """Ohmic spectral density with Debye cutoff (rad/s)."""
-       return eta * omega / (1.0 + (omega / omega_c)**2)
+       return eta * omega.clamp_min(0) / (1.0 + (omega / omega_c)**2)
 
 Thermal Balance
 ^^^^^^^^^^^^^^^

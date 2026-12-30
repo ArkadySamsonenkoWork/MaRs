@@ -8,7 +8,7 @@ import numpy as np
 from .contexts import Context, SummedContext
 from . import transform
 from .relaxation_channels.redfield import RedfieldRelaxationChannel
-from .relaxation_channels.base_couling_channels import CouplingChannelManager, combine_coupling_managers
+from .relaxation_channels.base_coupling_channels import CouplingChannelManager, combine_coupling_managers
 
 
 def concat_coupling_managers(contexts: tp.Sequence[Context]) -> CouplingChannelManager:

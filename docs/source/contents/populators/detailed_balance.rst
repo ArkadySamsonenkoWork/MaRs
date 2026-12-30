@@ -63,14 +63,22 @@ by the flag ``thermal_balance_mode``:
    thermal scaling.
 
 2. **Complement mode** (``"complement"``):
-   The input matrix is interpreted directly as physical rates
-   :math:`w_{ij} = w_{j \to i}`.  Missing backward rates
-   (where :math:`w_{ji} = 0` but :math:`w_{ij} > 0`) are inferred via
-   detailed balance:
+   For :math:`E_j > E_i`, the downward rate :math:`w_{ij}` describes
+   the transition :math:`j \to i`. If this rate is nonzero, it is retained
+   and the upward rate is recalculated even if it was already nonzero:
 
    .. math::
 
-      w_{ij} = w_{ji} \cdot \exp\left(-\frac{E_i - E_j}{k_B T}\right)
+      w_{ji}^{*} = w_{ij} \exp\left(-\frac{E_j-E_i}{k_B T}\right).
+
+   If only the upward rate is nonzero, it is retained and the missing
+   downward rate is reconstructed:
+
+   .. math::
+
+      w_{ij}^{*} = w_{ji} \exp\left(\frac{E_j-E_i}{k_B T}\right).
+
+   If both rates are zero, both remain zero.
 
 3. **Skip mode** (``"skip"``):  No thermal correction is applied.
 
@@ -214,7 +222,9 @@ contribution of population loss to dephasing rates.  The algorithm is:
    :math:`\text{colsum}_j = -\text{loss}_j`.  The values
    :math:`\text{colsum}_j` must be preserved after correction.
 
-4. **Symmetrize and apply Boltzmann factor** – For every pair :math:`i \neq j`
+4. **Correct the population transfer rates** – In complement mode, apply
+   the rule in *Input Convention* to each pair of off-diagonal entries
+   in the population block. In symmetric mode, for every pair :math:`i \neq j`
    with energy difference :math:`\Delta E_{ij} = E_j - E_i`,
    compute the symmetric average :math:`s_{ij} = (P_{ij} + P_{ji})/2`. Then
    define the new rates that satisfy detailed balance:
@@ -308,8 +318,10 @@ the spectral density :math:`J(\omega)` must also obey detailed balance to
 produce correct upward and downward transition rates.  The
 :meth:`~mars.population.thermal_corrections.ThermalBalanceCorrector.apply_matrix_transform`
 method is applied directly to the spectral density matrix
-:math:`J_{ij} = J(\omega_{ji})` (with :math:`\omega_{ji} = E_j - E_i` in
-rad/s).  The correction behaves exactly as described for the kinetic rate
+:math:`J_{ij} = J(\omega_{ji})` with :math:`\omega_{ji} = (E_j-E_i)/\hbar`
+for energies in joules. Positive angular frequencies correspond to downward
+transitions and negative angular frequencies to upward transitions.
+The correction behaves exactly as described for the kinetic rate
 matrix, guaranteeing
 
 .. math::

@@ -14,6 +14,8 @@ from torch import nn
 from ... import spin_model
 from .extensions import screening_operator
 
+from .eigh_eigen_fields_solvers import EighEigenSolver, BaseEigenSolver
+
 
 _OptionalTensor = tp.Optional[torch.Tensor]
 _Coefficients = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -152,51 +154,6 @@ def _reverse_blocks(values: torch.Tensor, same: torch.Tensor) -> torch.Tensor:
     last = torch.where(ends, levels, dim)
     last = last.flip(-1).cummin(dim=-1).values.flip(-1)
     return values.gather(-1, first + last - levels)
-
-
-class BaseEigenSolver(nn.Module, ABC):
-    @abstractmethod
-    def forward(self, Hamiltonian: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Calculate the eigenvalues and eigenvectors of a Hermitian Hamiltonian.
-
-        :param Hamiltonian: Hermitian Hamiltonian, shape [..., K, K].
-        :return: Calculated eigenvalues and eigenvectors.
-        """
-        pass
-
-    @abstractmethod
-    def compute_eigenvalues(self, F: torch.Tensor, G: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
-        """Calculate the eigenvalues of H(B) = F + B * G without eigenvectors.
-
-        :param F: Field-independent part of the Hamiltonian, shape [N, K, K] (or broadcastable at the public interface).
-        :param G: Field-dependent Hamiltonian coefficient, broadcastable with F.
-        :param B: Magnetic field, broadcastable with the Hamiltonian.
-        :return: Calculated eigenvalues in ascending order.
-        """
-        pass
-
-
-class EighEigenSolver(BaseEigenSolver):
-    """Default eigensystem solver based on torch.linalg.eigh.
-    """
-    def forward(self, Hamiltonian: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Calculate the eigenvalues and eigenvectors of a Hermitian Hamiltonian.
-
-                :param Hamiltonian: Hermitian Hamiltonian, shape [..., K, K].
-                :return: Eigenvalues in ascending order and corresponding
-                    eigenvectors stored in columns.
-                """
-        return torch.linalg.eigh(Hamiltonian)
-
-    def compute_eigenvalues(self, F: torch.Tensor, G: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
-        """Calculate the eigenvalues of H(B) = F + B * G without eigenvectors.
-
-        :param F: Field-independent part of the Hamiltonian, shape [N, K, K] (or broadcastable at the public interface).
-        :param G: Field-dependent Hamiltonian coefficient, broadcastable with F.
-        :param B: Magnetic field, broadcastable with the Hamiltonian.
-        :return: Calculated eigenvalues in ascending order.
-        """
-        return torch.linalg.eigvalsh(F + G * B)
 
 
 def has_sign_change(res_low: torch.Tensor, res_high: torch.Tensor) -> torch.Tensor:

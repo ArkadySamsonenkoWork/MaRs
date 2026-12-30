@@ -15,7 +15,7 @@ import typing as tp
 
 from .. import spin_model
 from . import transform
-from .relaxation_channels.base_couling_channels import CouplingChannelManager,\
+from .relaxation_channels.base_coupling_channels import CouplingChannelManager,\
     combine_coupling_managers, BaseRelaxationChannel
 
 from ..utils import align_eigenvector_phases
